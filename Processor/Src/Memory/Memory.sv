@@ -13,18 +13,18 @@ import CacheSystemTypes::*;
 import MemoryTypes::*;
 
 
-/* メインメモリモジュール
-Spartan-6のDRAMコントローラを模している。
-読み出しはパイプライン化されていて、DRAMアクセスの遅延をシミュレートできる。
+// メインメモリモジュール
+// Spartan-6のDRAMコントローラを模している。
+// 読み出しはパイプライン化されていて、DRAMアクセスの遅延をシミュレートできる。
+//
+// memAccess**には読出/書込の要求を書き込む。
+// 要求が受け付けられない場合、出力memAccessBusyがTRUEになる。
+//
+// memRead**には、読出結果が数サイクル遅れて出てくる。
+//
+// 読出レイテンシは、以下の式で表される。
+// BlockRAMのレイテンシ + パイプラインの深さ
 
-memAccess**には読出/書込の要求を書き込む。
-要求が受け付けられない場合、出力memAccessBusyがTRUEになる。
-
-memRead**には、読出結果が数サイクル遅れて出てくる。
-
-読出レイテンシは、以下の式で表される。
-BlockRAMのレイテンシ + パイプラインの深さ
-*/
 module Memory #(
     parameter INIT_HEX_FILE = ""    // Memory initialization file path
 )(
