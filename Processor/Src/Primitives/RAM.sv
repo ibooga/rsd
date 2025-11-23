@@ -776,7 +776,7 @@ module DistributedSharedMultiPortRAM #(
         for (genvar i = 0; i < READ_NUM-1; i++) begin
             `RSD_ASSERT_CLK_FMT(
                 clk,
-                !(ra >= ENTRY_NUM),
+                !(ra[i] >= ENTRY_NUM),
                 ("Port (%x) read from the outside of the RAM array.", i+1)
             );
         end
