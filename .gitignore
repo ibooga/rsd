@@ -27,6 +27,10 @@
 /Processor/Project/Verilator/obj_dir
 
 
+# Cadence
+/Processor/Project/Cadence
+
+
 # Synplify
 /Processor/Project/Synplify/Zedboard
 /Processor/Project/Synplify/Zedboard_post_synthesis
