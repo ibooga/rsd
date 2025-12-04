@@ -95,10 +95,17 @@ localparam CONF_MDT_ENTRY_NUM = 1024;   // The number of prediction table entrie
 // Total capacity = CONF_DCACHE_WAY_NUM * 2^CONF_DCACHE_INDEX_BIT_WIDTH * CONF_DCACHE_LINE_BYTE_NUM
 // The number of ways in a single set
 // This parameter must be a power of two. 1 is OK.
-localparam CONF_DCACHE_WAY_NUM = 2;
+
+// DEFAULT
+// localparam CONF_DCACHE_WAY_NUM = 2;
+// WIDE&SHALLOW
+localparam CONF_DCACHE_WAY_NUM = 8;
 
 // The number of index bits
-localparam CONF_DCACHE_INDEX_BIT_WIDTH = 9 - $clog2(CONF_DCACHE_WAY_NUM);   
+// DEFAULT
+// localparam CONF_DCACHE_INDEX_BIT_WIDTH = 9 - $clog2(CONF_DCACHE_WAY_NUM);
+// WIDE&SHALLOW
+localparam CONF_DCACHE_INDEX_BIT_WIDTH = 1;   // 2^1 = 2 sets
 
 // Line size. This parameter must be a power of two.
 localparam CONF_DCACHE_LINE_BYTE_NUM = 8;     

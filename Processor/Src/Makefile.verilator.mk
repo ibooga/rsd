@@ -7,7 +7,7 @@ TEST_CODE = Verification/TestCode/Asm/FP
 #TEST_CODE = Verification/TestCode/C/HelloWorld
 
 ifndef RSD_VERILATOR_BIN
-VERILATOR_BIN = verilator
+VERILATOR_BIN = /home/cai/forest_cva6/cva6/tools/verilator/bin/verilator
 else
 VERILATOR_BIN = $(RSD_VERILATOR_BIN)
 endif
