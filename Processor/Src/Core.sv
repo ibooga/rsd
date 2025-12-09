@@ -10,6 +10,9 @@
 
 import BasicTypes::*;
 import CacheSystemTypes::*;
+`ifdef RSD_USE_FA_DCACHE
+import FaCacheTypes::*;
+`endif
 import MemoryTypes::*;
 import MemoryMapTypes::*;
 import IO_UnitTypes::*;
@@ -185,7 +188,11 @@ output
         LoadQueue loadQueue( loadStoreUnitIF, recoveryManagerIF );
         StoreQueue storeQueue( loadStoreUnitIF, recoveryManagerIF );
         StoreCommitter storeCommitter(loadStoreUnitIF, recoveryManagerIF, ioUnitIF, debugIF, perfCounterIF);
+`ifdef RSD_USE_FA_DCACHE
+        FaDCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF);
+`else
         DCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF);
+`endif
     MemoryRegisterWriteStage memRwStage( /*memRwStageIF,*/ maStageIF, loadStoreUnitIF, registerFileIF, activeListIF, recoveryManagerIF, ctrlIF, debugIF );
 
 `ifdef RSD_MARCH_FP_PIPE

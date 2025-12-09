@@ -10,6 +10,7 @@ RSD_SRC_CFG = \
 	+define+RSD_MARCH_FP_PIPE \
 	+define+RSD_ENABLE_ZBA \
 	+define+RSD_ENABLE_ZICOND \
+	+define+RSD_USE_FA_DCACHE \
 
 #	+define+RSD_MARCH_UNIFIED_LDST_MEM_PIPE \
 #	+define+RSD_MARCH_UNIFIED_MULDIV_MEM_PIPE \
@@ -24,6 +25,7 @@ TYPES = \
 	Memory/MemoryMapTypes.sv \
 	RenameLogic/ActiveListIndexTypes.sv \
 	Cache/CacheSystemTypes.sv \
+	Cache/FaCacheTypes.sv \
 	Memory/MemoryTypes.sv \
 	Decoder/OpFormat.sv \
 	Decoder/MicroOp.sv \
@@ -146,6 +148,7 @@ CORE_MODULES = \
 	Scheduler/MemoryDependencyPredictor.sv \
 	Cache/CacheSystemIF.sv \
 	Cache/DCache.sv \
+	Cache/FaDCache.sv \
 	Cache/DCacheIF.sv \
 	Cache/ICache.sv \
 	Cache/MemoryAccessController.sv \
