@@ -98,13 +98,35 @@ localparam CONF_MDT_ENTRY_NUM = 1024;   // The number of prediction table entrie
 localparam CONF_DCACHE_WAY_NUM = 2;
 
 // The number of index bits
-localparam CONF_DCACHE_INDEX_BIT_WIDTH = 9 - $clog2(CONF_DCACHE_WAY_NUM);   
+localparam CONF_DCACHE_INDEX_BIT_WIDTH = 9 - $clog2(CONF_DCACHE_WAY_NUM);
 
 // Line size. This parameter must be a power of two.
-localparam CONF_DCACHE_LINE_BYTE_NUM = 8;     
+localparam CONF_DCACHE_LINE_BYTE_NUM = 8;
 
 // The number of MSHR entries.
-localparam CONF_DCACHE_MSHR_NUM = 2;   
+localparam CONF_DCACHE_MSHR_NUM = 2;
+
+
+// --- SeqDcache (Sequential Fully Associative Data Cache)
+// A fully associative cache that searches rows sequentially, checking all ways
+// in each row in parallel. Designed to eliminate side-channel vulnerabilities
+// from predictable address placement in set-associative caches.
+//
+// Total capacity = CONF_SEQDCACHE_ROW_NUM * CONF_SEQDCACHE_WAYS_PER_ROW * CONF_SEQDCACHE_LINE_BYTE_NUM
+
+// The number of rows to search sequentially.
+// Each row is searched in one cycle.
+localparam CONF_SEQDCACHE_ROW_NUM = 2;
+
+// The number of ways checked in parallel within each row.
+// This parameter must be a power of two.
+localparam CONF_SEQDCACHE_WAYS_PER_ROW = 8;
+
+// Line size. This parameter must be a power of two.
+localparam CONF_SEQDCACHE_LINE_BYTE_NUM = 8;
+
+// The number of MSHR entries for SeqDcache.
+localparam CONF_SEQDCACHE_MSHR_NUM = 2;   
 
 
 // --- I-cache

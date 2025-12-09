@@ -255,6 +255,210 @@ package CacheSystemTypes;
 
 
     //
+    // --- SeqDcache (Sequential Fully Associative Data Cache)
+    //
+
+    // Main cache parameters from configuration.
+    localparam SEQDCACHE_ROW_NUM = CONF_SEQDCACHE_ROW_NUM;
+    localparam SEQDCACHE_WAYS_PER_ROW = CONF_SEQDCACHE_WAYS_PER_ROW;
+    localparam SEQDCACHE_LINE_BYTE_NUM = CONF_SEQDCACHE_LINE_BYTE_NUM;
+    localparam SEQDCACHE_MSHR_NUM = CONF_SEQDCACHE_MSHR_NUM;
+
+    // Total number of cache entries
+    localparam SEQDCACHE_ENTRY_NUM = SEQDCACHE_ROW_NUM * SEQDCACHE_WAYS_PER_ROW;
+
+    // Bit widths for addressing
+    localparam SEQDCACHE_ROW_BIT_WIDTH = $clog2(SEQDCACHE_ROW_NUM) > 0 ? $clog2(SEQDCACHE_ROW_NUM) : 1;
+    localparam SEQDCACHE_WAY_BIT_WIDTH = $clog2(SEQDCACHE_WAYS_PER_ROW) > 0 ? $clog2(SEQDCACHE_WAYS_PER_ROW) : 1;
+    localparam SEQDCACHE_ENTRY_BIT_WIDTH = $clog2(SEQDCACHE_ENTRY_NUM) > 0 ? $clog2(SEQDCACHE_ENTRY_NUM) : 1;
+
+    // Line size
+    localparam SEQDCACHE_LINE_BYTE_NUM_BIT_WIDTH = $clog2(SEQDCACHE_LINE_BYTE_NUM);
+    localparam SEQDCACHE_LINE_BIT_WIDTH = SEQDCACHE_LINE_BYTE_NUM * 8;
+
+    // Tag bits: For fully associative, tag is entire address minus byte offset
+    localparam SEQDCACHE_TAG_BIT_WIDTH = PHY_ADDR_WIDTH - SEQDCACHE_LINE_BYTE_NUM_BIT_WIDTH;
+
+    // Type definitions
+    typedef logic [SEQDCACHE_ROW_BIT_WIDTH-1:0] SeqDcacheRowPath;
+    typedef logic [SEQDCACHE_WAY_BIT_WIDTH-1:0] SeqDcacheWayPath;
+    typedef logic [SEQDCACHE_ENTRY_BIT_WIDTH-1:0] SeqDcacheEntryPath;
+    typedef logic [SEQDCACHE_TAG_BIT_WIDTH-1:0] SeqDcacheTagPath;
+    typedef logic [SEQDCACHE_LINE_BIT_WIDTH-1:0] SeqDcacheLinePath;
+    typedef logic [SEQDCACHE_LINE_BYTE_NUM-1:0] SeqDcacheByteEnablePath;
+
+    // Tag+valid structure
+    typedef struct packed {
+        logic valid;
+        SeqDcacheTagPath tag;
+    } SeqDcacheTagValidPath;
+
+    // Line address (tag bits only, without byte offset)
+    typedef logic [SEQDCACHE_TAG_BIT_WIDTH-1:0] SeqDcacheLineAddr;
+
+    // Port configuration - same as DCache for compatibility
+    localparam SEQDCACHE_ARRAY_PORT_NUM = 2;
+    localparam SEQDCACHE_ARRAY_PORT_NUM_BIT_WIDTH = $clog2(SEQDCACHE_ARRAY_PORT_NUM);
+    typedef logic [SEQDCACHE_ARRAY_PORT_NUM_BIT_WIDTH-1:0] SeqDcacheArrayPortIndex;
+
+    // LSU ports - same as DCache for compatibility
+    localparam SEQDCACHE_LSU_READ_PORT_NUM = LOAD_ISSUE_WIDTH;
+    localparam SEQDCACHE_LSU_WRITE_PORT_NUM = 1;
+    localparam SEQDCACHE_LSU_PORT_NUM = SEQDCACHE_LSU_READ_PORT_NUM + SEQDCACHE_LSU_WRITE_PORT_NUM;
+
+    localparam SEQDCACHE_LSU_READ_PORT_BEGIN = 0;
+    localparam SEQDCACHE_LSU_WRITE_PORT_BEGIN = SEQDCACHE_LSU_READ_PORT_NUM;
+
+    localparam SEQDCACHE_MUX_PORT_NUM = SEQDCACHE_LSU_PORT_NUM + SEQDCACHE_MSHR_NUM;
+    typedef logic [$clog2(SEQDCACHE_MUX_PORT_NUM)-1:0] SeqDcacheMuxPortIndexPath;
+
+    // MSHR for SeqDcache
+    localparam SEQDCACHE_MSHR_NUM_BIT_WIDTH = $clog2(SEQDCACHE_MSHR_NUM) > 0 ? $clog2(SEQDCACHE_MSHR_NUM) : 1;
+    typedef logic [SEQDCACHE_MSHR_NUM_BIT_WIDTH-1:0] SeqDcache_MSHR_IndexPath;
+    typedef logic [SEQDCACHE_MSHR_NUM_BIT_WIDTH:0] SeqDcache_MSHR_CountPath;
+
+    // Memory access serials for SeqDcache (similar to DCache)
+    localparam SEQDCACHE_MEM_ACCESS_SERIAL_BIT_SIZE = $clog2(SEQDCACHE_MSHR_NUM + 1);
+    typedef logic [SEQDCACHE_MEM_ACCESS_SERIAL_BIT_SIZE-1:0] SeqDcacheMemAccessSerial;
+    localparam SEQDCACHE_MEM_WRITE_SERIAL_BIT_SIZE = $clog2(SEQDCACHE_MSHR_NUM) > 0 ? $clog2(SEQDCACHE_MSHR_NUM) : 1;
+    typedef logic [SEQDCACHE_MEM_WRITE_SERIAL_BIT_SIZE-1:0] SeqDcacheMemWriteSerial;
+
+    // SeqDcache phase (same as DCache phase for compatibility)
+    typedef enum logic [1:0]
+    {
+        SEQDCACHE_PHASE_NORMAL = 0,           // SeqDcache is operating normally.
+        SEQDCACHE_PHASE_FLUSH_PROCESSING = 1, // SeqDcache is flushing.
+        SEQDCACHE_PHASE_FLUSH_COMPLETE = 2    // SeqDcache flush is completed.
+    } SeqDcachePhase;
+
+    // Search phase for sequential row search
+    typedef enum logic [2:0]
+    {
+        SEQDCACHE_SEARCH_IDLE = 0,        // No active search
+        SEQDCACHE_SEARCH_ACTIVE = 1,      // Searching rows
+        SEQDCACHE_SEARCH_HIT = 2,         // Hit found
+        SEQDCACHE_SEARCH_MISS = 3,        // All rows searched, no hit
+        SEQDCACHE_SEARCH_CONFLICT = 4     // MSHR conflict detected
+    } SeqDcacheSearchPhase;
+
+    // MSHR Phase for SeqDcache (reusing DCache MSHR phases)
+    typedef enum logic [4:0]
+    {
+        SEQDCACHE_MSHR_PHASE_INVALID = 0,
+        SEQDCACHE_MSHR_PHASE_FLUSH_VICTIM_REQUEST = 1,
+        SEQDCACHE_MSHR_PHASE_FLUSH_VICTIM_RECEIVE_TAG = 2,
+        SEQDCACHE_MSHR_PHASE_FLUSH_VICTIM_RECEIVE_DATA = 3,
+        SEQDCACHE_MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM = 4,
+        SEQDCACHE_MSHR_PHASE_FLUSH_VICTIM_WRITE_COMPLETE = 5,
+        SEQDCACHE_MSHR_PHASE_FLUSH_CHECK = 6,
+        SEQDCACHE_MSHR_PHASE_VICTIM_REQUEST = 7,
+        SEQDCACHE_MSHR_PHASE_VICTIM_RECEIVE_TAG = 8,
+        SEQDCACHE_MSHR_PHASE_VICTIM_RECEIVE_DATA = 9,
+        SEQDCACHE_MSHR_PHASE_VICTIM_WRITE_TO_MEM = 10,
+        SEQDCACHE_MSHR_PHASE_VICTIM_WRITE_COMPLETE = 11,
+        SEQDCACHE_MSHR_PHASE_MISS_MERGE_STORE_DATA = 12,
+        SEQDCACHE_MSHR_PHASE_MISS_READ_MEM_REQUEST = 13,
+        SEQDCACHE_MSHR_PHASE_MISS_READ_MEM_RECEIVE = 14,
+        SEQDCACHE_MSHR_PHASE_UNCACHABLE_WRITE_TO_MEM = 15,
+        SEQDCACHE_MSHR_PHASE_UNCACHABLE_WRITE_COMPLETE = 16,
+        SEQDCACHE_MSHR_PHASE_MISS_WRITE_CACHE_REQUEST = 17,
+        SEQDCACHE_MSHR_PHASE_MISS_HANDLING_COMPLETE = 18
+    } SeqDcache_MSHR_Phase;
+
+    // MSHR structure for SeqDcache
+    typedef struct packed {
+        logic valid;
+        SeqDcache_MSHR_Phase phase;
+
+        // Victim information
+        logic victimDirty;
+        logic victimValid;
+        logic victimReceived;
+        PhyAddrPath victimAddr;
+
+        // Tag data for the searched entries (in fully associative, we store all tags from the row being evicted)
+        SeqDcacheTagPath [SEQDCACHE_WAYS_PER_ROW-1:0] tagDataOut;
+        logic [SEQDCACHE_WAYS_PER_ROW-1:0] tagValidOut;
+
+        // New access information
+        logic newValid;
+        PhyAddrPath newAddr;
+
+        // Memory serials
+        SeqDcacheMemAccessSerial memSerial;
+        SeqDcacheMemWriteSerial memWSerial;
+
+        // Cache line data
+        SeqDcacheLinePath line;
+
+        // State tracking
+        logic canBeInvalid;
+        logic isAllocatorLoadFlushed;
+        logic isAllocatedByStore;
+        logic isUncachable;
+
+        // Eviction target (global entry index for FIFO)
+        SeqDcacheEntryPath evictEntry;
+
+        // For flush operations
+        SeqDcacheEntryPath flushEntry;
+
+        // Active list pointer for flush tracking
+        ActiveListIndexPath activeListPtr;
+    } SeqDcacheMissStatusHandlingRegister;
+
+    // Port multiplexer input structure for SeqDcache
+    typedef struct packed {
+        SeqDcacheEntryPath entryIn;        // Target entry (for writes)
+        logic tagWE;                        // Tag write enable
+        SeqDcacheTagPath tagDataIn;        // Tag to write
+        logic tagValidIn;                   // Valid bit to write
+        logic dataWE_OnTagHit;              // Write data only on tag hit
+        logic dataWE;                       // Write data unconditionally
+        SeqDcacheLinePath dataDataIn;      // Data to write
+        SeqDcacheByteEnablePath dataByteWE; // Byte write enables
+        logic dataDirtyIn;                  // Dirty bit to write
+        SeqDcacheEntryPath evictEntry;     // Entry to evict (from FIFO)
+        logic isVictimEviction;             // Reading victim for eviction
+        logic isFlushReq;                   // Flush request
+    } SeqDcachePortMultiplexerIn;
+
+    // Tag output structure for SeqDcache
+    typedef struct packed {
+        SeqDcacheTagPath [SEQDCACHE_WAYS_PER_ROW-1:0] tagDataOut;  // Tags from current row
+        logic [SEQDCACHE_WAYS_PER_ROW-1:0] tagValidOut;            // Valid bits from current row
+        logic tagHit;                                               // Hit detected in current row
+        SeqDcacheWayPath hitWay;                                   // Which way hit in current row
+        SeqDcacheRowPath hitRow;                                   // Which row had the hit
+        logic mshrConflict;                                        // MSHR address conflict
+        logic mshrAddrHit;                                         // MSHR address match
+        SeqDcache_MSHR_IndexPath mshrAddrHitMSHRID;               // Matching MSHR ID
+        logic mshrReadHit;                                         // Can bypass from MSHR
+        SeqDcacheLinePath mshrReadData;                           // MSHR data for bypass
+    } SeqDcachePortMultiplexerTagOut;
+
+    // Data output structure for SeqDcache
+    typedef struct packed {
+        SeqDcacheLinePath dataDataOut;     // Cache line data
+        logic dataDirtyOut;                 // Dirty bit
+        SeqDcacheEntryPath fifoPtr;        // Current FIFO pointer for replacement
+    } SeqDcachePortMultiplexerDataOut;
+
+    // Memory port multiplexer structures for SeqDcache
+    typedef struct packed {
+        PhyAddrPath addr;
+        SeqDcacheLinePath data;
+        logic we;
+    } SeqDcacheMemoryPortMultiplexerIn;
+
+    typedef struct packed {
+        logic ack;
+        SeqDcacheMemAccessSerial serial;
+        SeqDcacheMemWriteSerial wserial;
+    } SeqDcacheMemoryPortMultiplexerOut;
+
+
+    //
     // --- ICache
     //
 
