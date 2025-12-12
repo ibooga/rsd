@@ -21,10 +21,16 @@ module PerformanceCounter (
             if (port.loadMiss[i]) begin
                 next.numLoadMiss++;
             end
+            if (port.loadHit[i]) begin
+                next.numLoadHit++;
+            end
         end
         for ( int i = 0; i < STORE_ISSUE_WIDTH; i++ ) begin
             if (port.storeMiss[i]) begin
                 next.numStoreMiss++;
+            end
+            if (port.storeHit[i]) begin
+                next.numStoreHit++;
             end
         end
         next.numIC_Miss += port.icMiss ? 1 : 0;

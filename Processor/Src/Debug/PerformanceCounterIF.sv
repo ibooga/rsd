@@ -19,9 +19,11 @@ interface PerformanceCounterIF( input logic clk, rst );
     // I Cache misses
     logic icMiss;
 
-    // D cache misses
+    // D cache misses and hits
     logic loadMiss[LOAD_ISSUE_WIDTH];
+    logic loadHit[LOAD_ISSUE_WIDTH];
     logic storeMiss[STORE_ISSUE_WIDTH];
+    logic storeHit[STORE_ISSUE_WIDTH];
     
     // Speculative memory access
     logic storeLoadForwardingFail;
@@ -37,7 +39,9 @@ interface PerformanceCounterIF( input logic clk, rst );
         rst,
         icMiss,
         loadMiss,
+        loadHit,
         storeMiss,
+        storeHit,
         storeLoadForwardingFail,
         memDepPredMiss,
         branchPredMiss,
@@ -58,7 +62,8 @@ interface PerformanceCounterIF( input logic clk, rst );
 
     modport MemoryTagAccessStage (
     output
-        loadMiss
+        loadMiss,
+        loadHit
     );
     
     modport RecoveryManager (
@@ -70,7 +75,8 @@ interface PerformanceCounterIF( input logic clk, rst );
 
     modport StoreCommitter (
     output
-        storeMiss
+        storeMiss,
+        storeHit
     );
 
     modport CSR (

@@ -23,10 +23,12 @@ import PipelineTypes::*;
 // --- Hardware Counter
 //
 
-typedef struct packed { // 
+typedef struct packed { //
     DataPath numIC_Miss;
     DataPath numLoadMiss;
     DataPath numStoreMiss;
+    DataPath numLoadHit;
+    DataPath numStoreHit;
     DataPath numBranchPredMiss;
 
     DataPath numBranchPredMissDetectedOnDecode;
