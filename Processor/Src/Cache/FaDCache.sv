@@ -689,16 +689,16 @@ module FaDCache(
             nextMSHR.canBeInvalid = TRUE;
         end
 
-        // Clear MSHR only via canBeInvalid path (after load completes successfully)
-        // OR when the allocator load was flushed
-        // OR when it's a store (stores don't need canBeInvalid - they complete when
-        // phase reaches MISS_HANDLING_COMPLETE)
+        // MSHR Cleanup: Clear MSHR when it reaches MISS_HANDLING_COMPLETE and is ready
+        // This is the ONLY place where MSHR should be invalidated (unified cleanup path)
+        // - For loads: canBeInvalid is set when load completes (via makeMSHRCanBeInvalidDirect)
+        // - For stores: isStore flag allows immediate cleanup (stores don't need canBeInvalid)
+        // - For flushed loads: canBeInvalid is set when allocator load is flushed
         if (mshr.valid && (mshr.canBeInvalid || mshr.isStore) &&
             mshr.phase == MSHR_PHASE_MISS_HANDLING_COMPLETE) begin
-            nextMSHR.valid = FALSE;
+            // Reset ALL MSHR fields to avoid stale state
+            nextMSHR = '0;
             nextMSHR.phase = MSHR_PHASE_INVALID;
-            nextMSHR.canBeInvalid = FALSE;
-            nextMSHR.isAllocatorLoadFlushed = FALSE;
         end
 
         // If allocator load was flushed, skip to completion phase to allow MSHR cleanup
@@ -1000,13 +1000,13 @@ module FaDCache(
                     lsu.dcWriteHit = TRUE;
                     lsu.dcWriteBusy = FALSE;
 
-                    // Clear MSHR - store hit is complete
-                    // IMPORTANT: Set phase to MISS_HANDLING_COMPLETE, not INVALID!
-                    // StoreCommitter uses the MSHR path (headStoreHasAllocatedMSHRPipeReg)
-                    // and waits for mshrPhase > MISS_WRITE_CACHE_REQUEST.
-                    // If we set phase to INVALID (0), StoreCommitter will stall forever.
+                    // Store hit complete - transition to MISS_HANDLING_COMPLETE
+                    // StoreCommitter waits for mshrPhase > MISS_WRITE_CACHE_REQUEST (17)
+                    // so we must reach phase 18 (MISS_HANDLING_COMPLETE) before cleanup.
+                    // DO NOT set valid=FALSE here - let the unified cleanup logic handle it.
+                    // The cleanup at lines 697-702 will clear ALL MSHR fields properly.
                     nextMSHR.phase = MSHR_PHASE_MISS_HANDLING_COMPLETE;
-                    nextMSHR.valid = FALSE;
+                    // Keep valid=TRUE so cleanup logic fires on next cycle
 
                     nextState = ST_IDLE;
                 end
@@ -1256,9 +1256,11 @@ module FaDCache(
                 // For loads to same address, mshrReadHit will be TRUE
 
                 if (regReqIsWrite) begin
-                    // Store: signal hit and clear MSHR immediately
+                    // Store complete after miss handling - signal completion
+                    // Phase is already MISS_HANDLING_COMPLETE (set above)
+                    // DO NOT set valid=FALSE here - let the unified cleanup logic handle it
                     lsu.dcWriteHit = TRUE;
-                    nextMSHR.valid = FALSE;
+                    // Keep valid=TRUE so cleanup logic fires on next cycle
                     nextState = ST_IDLE;
                 end else begin
                     // Load: Keep MSHR valid for replaying loads to use via mshrReadHit
