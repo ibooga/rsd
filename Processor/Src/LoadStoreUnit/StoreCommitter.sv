@@ -315,11 +315,7 @@ module StoreCommitter(
 
 `ifndef RSD_DISABLE_PERFORMANCE_COUNTER
         for (int i = 0; i < STORE_ISSUE_WIDTH; i++) begin
-            perfCounter.storeMiss[i] = i == 0 ? finishWriteBack : FALSE;  // Only supports a single store port
-            // Store hit: tag stage valid, condition enabled, not IO, cache hit (no stall)
-            perfCounter.storeHit[i] = i == 0 ?
-                (tagStagePipeReg.valid && tagStagePipeReg.condEnabled && !tagStagePipeReg.isIO &&
-                 !headStoreHasAllocatedMSHRPipeReg && port.dcWriteHit) : FALSE;
+            perfCounter.storeMiss[i] = i == 0 ? finishWriteBack : FALSE;  // Only supports a single store port 
         end
 `endif
     end

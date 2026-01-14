@@ -257,6 +257,10 @@ module FaDCache(
     // but read by MemoryTagAccessStage one cycle later.
     logic regLoadHasAllocatedMSHR [DCACHE_LSU_READ_PORT_NUM];
 
+    // Track whether this load actually caused a NEW MSHR allocation
+    // This is used for performance counting to avoid over-counting replayed loads
+    logic regLoadIsNewMSHRAlloc [DCACHE_LSU_READ_PORT_NUM];
+
     // Flush detection for MSHR - detect when allocator load is flushed
     logic flushMSHR_Entry;
 
@@ -343,6 +347,7 @@ module FaDCache(
             end
             for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
                 regLoadHasAllocatedMSHR[i] <= FALSE;
+                regLoadIsNewMSHRAlloc[i] <= FALSE;
             end
         end
         else begin
@@ -408,23 +413,34 @@ module FaDCache(
                 end
 
                 for (int i = 0; i < LOAD_ISSUE_WIDTH; i++) begin
-                    regMshrReadHit[i] <= effectiveMshrValid &&
+                    logic willHit;
+                    willHit = effectiveMshrValid &&
                         (effectiveMshrPhase == MSHR_PHASE_MISS_WRITE_CACHE_REQUEST ||
                          effectiveMshrPhase == MSHR_PHASE_MISS_HANDLING_COMPLETE) &&
                         lsu.dcReadReq[i] &&
                         (ToLinePartFromFullAddr(lsu.dcReadAddr[i]) == ToLinePartFromFullAddr(effectiveMshrAddr));
+                    regMshrReadHit[i] <= willHit;
                     regMshrReadData[i] <= effectiveMshrLine;
                     regMshrAddrHit[i] <= effectiveMshrValid &&
                         lsu.dcReadReq[i] &&
                         (ToLinePartFromFullAddr(lsu.dcReadAddr[i]) == ToLinePartFromFullAddr(effectiveMshrAddr));
+
                 end
 
                 // Register loadHasAllocatedMSHR for pipeline timing
                 // This is read by MemoryTagAccessStage one cycle after dcReadReq is sent.
                 // We compute it based on the CURRENT cycle's dcReadActiveListPtr (from MemoryExecutionStage).
+                //
+                // loadHasAllocatedMSHR is used for TWO purposes:
+                // 1. Performance counting (counts new cache misses)
+                // 2. MSHR cleanup (via makeMSHRCanBeInvalidDirect)
+                //
+                // The first condition handles re-issued loads after flush - they need
+                // loadHasAllocatedMSHR=TRUE for MSHR cleanup even though they didn't
+                // originally allocate the MSHR.
                 for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
                     regLoadHasAllocatedMSHR[i] <=
-                        // FIX: MSHR has data ready for THIS load's address (handles flushed & re-issued loads)
+                        // MSHR has data ready for THIS load's address (handles flushed & re-issued loads)
                         // Any load to the same address can "take ownership" of the completed MSHR
                         // This allows re-issued loads (after flush) to signal makeMSHRCanBeInvalidDirect
                         (effectiveMshrValid && !mshr.isStore && (i == 0) &&
@@ -439,6 +455,12 @@ module FaDCache(
                         // Conditions must match state machine:
                         // - MSHR is free (or being invalidated)
                         // - Not a replaying load for an existing MSHR allocation
+                        (state == ST_IDLE && (!mshr.valid || mshrBeingInvalidated) &&
+                         lsu.dcReadReq[0] && !mshrAlreadyAllocForLoad_seq && (i == 0));
+
+                    // Track ONLY actual new MSHR allocations for performance counting
+                    // This is the third condition above - when we actually allocate a new MSHR
+                    regLoadIsNewMSHRAlloc[i] <=
                         (state == ST_IDLE && (!mshr.valid || mshrBeingInvalidated) &&
                          lsu.dcReadReq[0] && !mshrAlreadyAllocForLoad_seq && (i == 0));
                 end
@@ -595,6 +617,7 @@ module FaDCache(
     
     // Combinational temporary variables (declared outside always_comb for Verilator)
     logic combHit;
+    FaDCacheWayPath combHitWay;
     logic vDirty;
     FaDCacheRowPath vRow;
     FaDCacheWayPath vWay;
@@ -614,6 +637,7 @@ module FaDCache(
 
         // Reset temporary variables
         combHit = FALSE;
+        combHitWay = '0;
         vDirty = FALSE;
         vRow = '0;
         vWay = '0;
@@ -729,6 +753,7 @@ module FaDCache(
         // dcReadActiveListPtr, and we output that registered value here.
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
             lsu.loadHasAllocatedMSHR[i] = regLoadHasAllocatedMSHR[i];
+            lsu.loadIsNewMSHRAlloc[i] = regLoadIsNewMSHRAlloc[i];
             lsu.loadMSHRID[i] = '0;
         end
         // storeHasAllocatedMSHR is computed later after mshrConflictWrite is defined
@@ -930,9 +955,11 @@ module FaDCache(
                     // To minimize latency for Row 0, we should check combinational.
 
                     combHit = FALSE;
+                    combHitWay = 0;
                     for (int w=0; w < DCACHE_WAY_NUM; w++) begin
                         if (arrayTagOut[w].valid && (arrayTagOut[w].tag == ToFaTag(regReqAddr))) begin
                             combHit = TRUE;
+                            combHitWay = w;
                         end
                     end
 
@@ -1034,6 +1061,8 @@ module FaDCache(
                             nextState = ST_UNCACHABLE_MERGE;
                         end else begin
                             // Uncachable load: return data via MSHR, don't update cache
+                            // Set phase to MISS_HANDLING_COMPLETE so mshrReadHit works immediately
+                            nextMSHR.phase = MSHR_PHASE_MISS_HANDLING_COMPLETE;
                             nextState = ST_RETRY_WAIT;
                         end
                     end else begin
@@ -1192,14 +1221,18 @@ module FaDCache(
                 // dcReadBusy/dcWriteBusy are set centrally based on MSHR conflict
 
                 // Write merged line back to memory
-                cacheSystem.dcMemAccessReq.valid = TRUE;
-                cacheSystem.dcMemAccessReq.we = TRUE;
-                cacheSystem.dcMemAccessReq.addr = ToLineAddrFromFullAddr(regReqAddr);
-                cacheSystem.dcMemAccessReq.data = mshr.line;
+                // Only send request if not yet acknowledged (phase != UNCACHABLE_WRITE_COMPLETE)
+                if (mshr.phase != MSHR_PHASE_UNCACHABLE_WRITE_COMPLETE) begin
+                    cacheSystem.dcMemAccessReq.valid = TRUE;
+                    cacheSystem.dcMemAccessReq.we = TRUE;
+                    cacheSystem.dcMemAccessReq.addr = ToLineAddrFromFullAddr(regReqAddr);
+                    cacheSystem.dcMemAccessReq.data = mshr.line;
+                end
 
                 if (cacheSystem.dcMemAccessReqAck.ack) begin
                     // Write request accepted - wait for completion
                     nextMSHR.memWSerial = cacheSystem.dcMemAccessReqAck.wserial;
+                    nextMSHR.phase = MSHR_PHASE_UNCACHABLE_WRITE_COMPLETE;
                     nextState = ST_UNCACHABLE_WAIT;
                 end
             end

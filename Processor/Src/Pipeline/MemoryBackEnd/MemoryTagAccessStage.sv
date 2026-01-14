@@ -517,11 +517,6 @@ module MemoryTagAccessStage(
             // Record misses only when a MSHR entry is allocated.
             perfCounter.loadMiss[i] =
                 ldUpdate[i] && isLoad[i] && ldMSHR_Allocated[i];
-            // Record hits when load succeeds without allocating MSHR
-            // (either DCache hit, MSHR read hit, or store forwarding)
-            perfCounter.loadHit[i] =
-                ldUpdate[i] && isLoad[i] && !ldMSHR_Allocated[i] &&
-                (loadStoreUnit.dcReadHit[i] || loadStoreUnit.mshrReadHit[i] || loadStoreUnit.storeLoadForwarded[i]);
         end
 `endif
 
