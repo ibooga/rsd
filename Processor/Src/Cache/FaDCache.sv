@@ -317,6 +317,8 @@ module FaDCacheArrayPortArbiter(DCacheIF.DCacheArrayPortArbiter port);
 
     logic req[DCACHE_MUX_PORT_NUM];
     logic grant[DCACHE_MUX_PORT_NUM];
+    logic faSearchAnyActive;    // TRUE when any port is doing FA search
+    logic lsuGrantedThisCycle;  // Used to serialize LSU grants (at most one per cycle)
 
     DCacheMuxPortIndexPath cacheArrayInSel[DCACHE_ARRAY_PORT_NUM];
     DCacheArrayPortIndex   cacheArrayOutSel[DCACHE_MUX_PORT_NUM];
@@ -343,18 +345,43 @@ module FaDCacheArrayPortArbiter(DCacheIF.DCacheArrayPortArbiter port);
             req[r + DCACHE_LSU_PORT_NUM] = port.mshrCacheReq[r];
         end
 
+        // Compute faSearchAnyActive - TRUE if any port is doing FA search
+        faSearchAnyActive = FALSE;
+        for (int p = 0; p < DCACHE_LSU_PORT_NUM; p++) begin
+            faSearchAnyActive = faSearchAnyActive || port.faSearchBusy[p];
+        end
+
         // Arbitrate
+        // Skip ports doing FA search (faSearchBusy is based on registered FSM state).
+        // Block ALL LSU requests when ANY FA search is in progress.
+        // This ensures only one FA search runs at a time, keeping a port available for MSHR.
+        lsuGrantedThisCycle = FALSE;
+
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++ ) begin
             cacheArrayInGrant[p] = FALSE;
             cacheArrayInSel[p] = '0;
-            for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
-                if (req[r]) begin
-                    req[r] = FALSE;
-                    grant[r] = TRUE;
-                    cacheArrayInSel[p] = r;
-                    cacheArrayOutSel[r] = p;
-                    cacheArrayInGrant[p] = TRUE;
-                    break;
+
+            // Skip ports doing FA search - don't overwrite muxInReg
+            if (port.faSearchBusy[p]) begin
+                // Skip this port, continue to next
+            end
+            else begin
+                for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
+                    // Block LSU requests if any FA search is in progress, or if we already granted one this cycle
+                    if (r < DCACHE_LSU_PORT_NUM && (faSearchAnyActive || lsuGrantedThisCycle)) begin
+                        // Skip this LSU request
+                    end
+                    else if (req[r]) begin
+                        req[r] = FALSE;
+                        grant[r] = TRUE;
+                        cacheArrayInSel[p] = r;
+                        cacheArrayOutSel[r] = p;
+                        cacheArrayInGrant[p] = TRUE;
+                        if (r < DCACHE_LSU_PORT_NUM) begin
+                            lsuGrantedThisCycle = TRUE;
+                        end
+                        break;
+                    end
                 end
             end
         end
@@ -581,17 +608,23 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             rowHasInvalid[p] = FALSE;
             rowFirstInvalidWay[p] = '0;
 
+            // NOTE: searchBusy is now based purely on FSM state (registered).
+            // This avoids combinational loop with the arbiter.
+            // The 1-cycle delay is acceptable because in the grant cycle:
+            // - The arbiter has already granted and the inner loop broke
+            // - The muxInReg will be loaded with this request's data
+            // - In the next cycle, faSearchBusy will be TRUE and arbiter skips this port
+
             case (searchState[p])
                 FA_SEARCH_IDLE: begin
-                    // Start search when a new request arrives and gets grant
+                    // Start search when registered grant arrives (one cycle after actual grant)
                     // Only LSU ports do FA search, MSHR ports use direct index
                     if (portInRegGrantTagStg[p] && p < DCACHE_LSU_PORT_NUM) begin
                         // Check if this is a tag read (not a write from MSHR)
                         if (!muxInReg[p].tagWE && !muxInReg[p].isVictimEviction && !muxInReg[p].isFlushReq) begin
                             nextSearchState[p] = FA_SEARCH_READ_ROW;
                             nextSearchRow[p] = '0;  // Start from row 0
-                            // IMPORTANT: Set busy immediately when starting search
-                            // This prevents the pipeline from proceeding before search completes
+                            // Keep busy TRUE during FSM transition
                             searchBusy[p] = TRUE;
                         end
                     end
@@ -608,9 +641,11 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
 
                     // Compare tags for all ways in current row
                     for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
-                        // Compare using FA tag (full tag including former index bits)
+                        // Compare stored 18-bit tag with the upper 18 bits of searchTag
+                        // searchTag[FA_DCACHE_TAG_BIT_WIDTH-1:DCACHE_INDEX_BIT_WIDTH] extracts addr[21:4]
+                        // which matches the 18-bit tag stored in the array
                         if (tagArrayValidOutTmp[way][p] &&
-                            tagArrayDataOutTmp[way][p] == searchTag[p][DCACHE_TAG_BIT_WIDTH-1:0]) begin
+                            tagArrayDataOutTmp[way][p] == searchTag[p][FA_DCACHE_TAG_BIT_WIDTH-1:DCACHE_INDEX_BIT_WIDTH]) begin
                             rowHasHit[p] = TRUE;
                             rowHitWay[p] = way;
                         end
@@ -723,17 +758,30 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             repHitWay[p] = '0;
             repIsHit[p] = FALSE;
 
-            // DIAGNOSTIC: Temporarily use single-cycle comparison for ALL ports
-            // This bypasses FA search to verify rest of code works correctly
-            // TODO: Re-enable FA search once pipeline integration is fixed
-            for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
-                tagHit[way][p] =
-                    (tagArrayDataOutTmp[way][p] == muxInReg[p].tagDataIn) &&
-                    tagArrayValidOutTmp[way][p] &&
-                    !mshrConflict[p];
-                if (tagHit[way][p]) begin
-                    repHitWay[p] = way;
+            // Hit detection differs for LSU ports (FA search) vs MSHR ports (direct index)
+            if (p < DCACHE_LSU_PORT_NUM) begin
+                // LSU ports: Use FA search results
+                // FA search completes with searchComplete=TRUE, hit indicated by searchFoundHit
+                if (searchComplete[p] && searchFoundHit[p] && !mshrConflict[p]) begin
                     repIsHit[p] = TRUE;
+                    repHitWay[p] = searchHitWay[p];
+                end
+                // Set tagHit for output (used by downstream logic)
+                for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                    tagHit[way][p] = (way == searchHitWay[p]) && searchComplete[p] && searchFoundHit[p] && !mshrConflict[p];
+                end
+            end
+            else begin
+                // MSHR ports: Use single-cycle tag comparison (direct index access)
+                for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                    tagHit[way][p] =
+                        (tagArrayDataOutTmp[way][p] == muxInReg[p].tagDataIn) &&
+                        tagArrayValidOutTmp[way][p] &&
+                        !mshrConflict[p];
+                    if (tagHit[way][p]) begin
+                        repHitWay[p] = way;
+                        repIsHit[p] = TRUE;
+                    end
                 end
             end
         end
@@ -846,14 +894,14 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
             port.lsuMuxTagOut[r] = muxTagOut[r];
             port.lsuMuxDataOut[r] = muxDataOut[r];
-            // DIAGNOSTIC: FA Search disabled, always report not busy
-            // port.faSearchBusy[r] = searchBusy[r];
-            port.faSearchBusy[r] = FALSE;
+            // FA Search busy signal (combinational) - for dcReadBusy, set immediately when search starts
+            port.faSearchBusy[r] = searchBusy[r];
         end
         for (int r = 0; r < MSHR_NUM; r++) begin
             port.mshrCacheMuxTagOut[r] = muxTagOut[r + DCACHE_LSU_PORT_NUM];
             port.mshrCacheMuxDataOut[r] = muxDataOut[r + DCACHE_LSU_PORT_NUM];
         end
+
     end
 
 endmodule : FaDCacheArrayPortMultiplexer
@@ -1153,6 +1201,7 @@ module FaDCache(
     PhyAddrPath dcReadAddrRegDataStg[DCACHE_LSU_READ_PORT_NUM];
     logic dcReadReqReg[DCACHE_LSU_READ_PORT_NUM];
     logic lsuCacheGrtReg[DCACHE_LSU_PORT_NUM];
+    logic faSearchAnyActive;  // TRUE when any port is doing FA search (used to serialize searches)
     logic dcReadUncachableReg[DCACHE_LSU_READ_PORT_NUM];
     ActiveListIndexPath dcReadActiveListPtrReg[DCACHE_LSU_READ_PORT_NUM];
 
@@ -1202,9 +1251,21 @@ module FaDCache(
             dcWriteReqReg <= '0;
         end
         else begin
-            // Original: update lsuCacheGrtReg every cycle
-            // (FA search disabled, so no need to hold during search)
-            lsuCacheGrtReg <= port.lsuCacheGrt;
+            // For FA search: Hold lsuCacheGrtReg TRUE during search
+            // This ensures hit detection works when search completes
+            for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+                if (port.faSearchBusy[i]) begin
+                    // Hold grant during FA search - don't update
+                    // lsuCacheGrtReg[i] stays at its current value
+                end
+                else begin
+                    lsuCacheGrtReg[i] <= port.lsuCacheGrt[i];
+                end
+            end
+            // MSHR ports don't do FA search, update normally
+            for (int i = DCACHE_LSU_PORT_NUM; i < DCACHE_ARRAY_PORT_NUM; i++) begin
+                lsuCacheGrtReg[i] <= port.lsuCacheGrt[i];
+            end
 
             for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
                 dcReadReqReg[i] <= lsu.dcReadReq[i];
@@ -1453,13 +1514,19 @@ module FaDCache(
         port.lsuCacheGrtReg = lsuCacheGrtReg;
 
         // Output control signals
-        // For FA cache: dcReadBusy when MSHR conflict OR when FA search is in progress
+        // For FA cache: Stall ALL loads when ANY FA search is in progress.
+        // This serializes FA searches, ensuring at most one port is blocked at a time.
+        // This keeps at least one port available for MSHR operations, preventing deadlock.
+        faSearchAnyActive = FALSE;
+        for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+            faSearchAnyActive = faSearchAnyActive || port.faSearchBusy[i];
+        end
+
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
-            lsu.dcReadBusy[i] = mshrConflict[i] || port.faSearchBusy[i];
+            lsu.dcReadBusy[i] = mshrConflict[i] || faSearchAnyActive;
         end
         // For writes, also stall during FA search
-        lsu.dcWriteBusy = mshrConflict[DCACHE_LSU_WRITE_PORT_BEGIN] ||
-                          port.faSearchBusy[DCACHE_LSU_WRITE_PORT_BEGIN];
+        lsu.dcWriteBusy = mshrConflict[DCACHE_LSU_WRITE_PORT_BEGIN] || faSearchAnyActive;
 
         // MSHR addr/data hit and data signals for MemoryAccessBackend
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin

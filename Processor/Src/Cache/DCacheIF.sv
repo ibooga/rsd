@@ -149,6 +149,7 @@ input
         lsuCacheReq,
         mshrCacheReq,
         dcFlushing,
+        faSearchBusy,
     output
         lsuCacheGrt,
         mshrCacheGrt,
