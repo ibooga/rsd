@@ -31,7 +31,7 @@
 import BasicTypes::*;
 import OpFormatTypes::*;
 import CacheSystemTypes::*;
-import OpFormatTypes::*;
+import FaCacheTypes::*;
 import MemoryMapTypes::*;
 import LoadStoreUnitTypes::*;
 import ActiveListIndexTypes::*;
@@ -427,6 +427,49 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
     // 置き換え情報のインデクスが被ってるかどうか
     logic isReplSameIndex[DCACHE_ARRAY_PORT_NUM];
 
+    // =========================================================================
+    // FA Search Controller State (per port)
+    // =========================================================================
+    // Search FSM state
+    FaSearchState searchState[DCACHE_ARRAY_PORT_NUM];
+    FaSearchState nextSearchState[DCACHE_ARRAY_PORT_NUM];
+
+    // Current row being searched
+    DCacheIndexPath searchRow[DCACHE_ARRAY_PORT_NUM];
+    DCacheIndexPath nextSearchRow[DCACHE_ARRAY_PORT_NUM];
+
+    // Registered tag for comparison during search
+    FaDCacheTagPath searchTag[DCACHE_ARRAY_PORT_NUM];
+
+    // Search results (accumulated across rows)
+    logic searchFoundHit[DCACHE_ARRAY_PORT_NUM];
+    DCacheIndexPath searchHitRow[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath searchHitWay[DCACHE_ARRAY_PORT_NUM];
+
+    // First invalid slot found during search (for allocation without eviction)
+    logic searchFoundInvalid[DCACHE_ARRAY_PORT_NUM];
+    DCacheIndexPath searchFirstInvalidRow[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath searchFirstInvalidWay[DCACHE_ARRAY_PORT_NUM];
+
+    // Search control signals
+    logic searchBusy[DCACHE_ARRAY_PORT_NUM];
+    logic searchComplete[DCACHE_ARRAY_PORT_NUM];
+
+    // Combinational signals for current row comparison
+    logic rowHasHit[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath rowHitWay[DCACHE_ARRAY_PORT_NUM];
+    logic rowHasInvalid[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath rowFirstInvalidWay[DCACHE_ARRAY_PORT_NUM];
+
+    // Variables for replacement index computation (declared here since Verilator
+    // doesn't support variable declarations inside always_comb for loops)
+    DCacheIndexPath replActualIndex[DCACHE_ARRAY_PORT_NUM];
+    DCacheIndexPath replOtherIndex[DCACHE_ARRAY_PORT_NUM];
+
+    // FA tag variables for MSHR conflict detection
+    FaDCacheTagPath reqFaTag[DCACHE_ARRAY_PORT_NUM];
+    FaDCacheTagPath mshrFaTag[MSHR_NUM];
+
     always_ff @(posedge port.clk) begin
 
 
@@ -454,6 +497,53 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
                 portOutRegDataStg[i] <= portOutRegTagStg[i];
             end
         end
+
+        // =====================================================================
+        // FA Search FSM State Update
+        // =====================================================================
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            if (port.rst) begin
+                searchState[p] <= FA_SEARCH_IDLE;
+                searchRow[p] <= '0;
+                searchTag[p] <= '0;
+                searchFoundHit[p] <= FALSE;
+                searchHitRow[p] <= '0;
+                searchHitWay[p] <= '0;
+                searchFoundInvalid[p] <= FALSE;
+                searchFirstInvalidRow[p] <= '0;
+                searchFirstInvalidWay[p] <= '0;
+            end
+            else begin
+                searchState[p] <= nextSearchState[p];
+                searchRow[p] <= nextSearchRow[p];
+
+                // Capture search tag when starting a new search
+                if (searchState[p] == FA_SEARCH_IDLE && nextSearchState[p] == FA_SEARCH_READ_ROW) begin
+                    // Use the full FA tag (includes former index bits)
+                    searchTag[p] <= ToFaTag({muxInReg[p].tagDataIn, muxInReg[p].indexIn, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}});
+                end
+
+                // Update hit result when hit found in current row
+                if (searchState[p] == FA_SEARCH_CHECK_ROW && rowHasHit[p] && !searchFoundHit[p]) begin
+                    searchFoundHit[p] <= TRUE;
+                    searchHitRow[p] <= searchRow[p];
+                    searchHitWay[p] <= rowHitWay[p];
+                end
+
+                // Track first invalid slot found
+                if (searchState[p] == FA_SEARCH_CHECK_ROW && rowHasInvalid[p] && !searchFoundInvalid[p]) begin
+                    searchFoundInvalid[p] <= TRUE;
+                    searchFirstInvalidRow[p] <= searchRow[p];
+                    searchFirstInvalidWay[p] <= rowFirstInvalidWay[p];
+                end
+
+                // Clear results when search completes and returns to idle
+                if (searchState[p] == FA_SEARCH_COMPLETE && nextSearchState[p] == FA_SEARCH_IDLE) begin
+                    searchFoundHit[p] <= FALSE;
+                    searchFoundInvalid[p] <= FALSE;
+                end
+            end
+        end
     end
 
 
@@ -471,6 +561,92 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             portMSHRData[r] = port.mshrData[r];
         end
 
+        // Tag array outputs (assigned early because FA search FSM reads them)
+        tagArrayDataOutTmp = port.tagArrayDataOut;
+        tagArrayValidOutTmp = port.tagArrayValidOut;
+
+        // =====================================================================
+        // FA Search FSM Next-State Logic
+        // =====================================================================
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            // Default: stay in current state
+            nextSearchState[p] = searchState[p];
+            nextSearchRow[p] = searchRow[p];
+            searchBusy[p] = FALSE;
+            searchComplete[p] = FALSE;
+
+            // Row comparison signals (used in CHECK_ROW state)
+            rowHasHit[p] = FALSE;
+            rowHitWay[p] = '0;
+            rowHasInvalid[p] = FALSE;
+            rowFirstInvalidWay[p] = '0;
+
+            case (searchState[p])
+                FA_SEARCH_IDLE: begin
+                    // Start search when a new request arrives and gets grant
+                    // Only LSU ports do FA search, MSHR ports use direct index
+                    if (portInRegGrantTagStg[p] && p < DCACHE_LSU_PORT_NUM) begin
+                        // Check if this is a tag read (not a write from MSHR)
+                        if (!muxInReg[p].tagWE && !muxInReg[p].isVictimEviction && !muxInReg[p].isFlushReq) begin
+                            nextSearchState[p] = FA_SEARCH_READ_ROW;
+                            nextSearchRow[p] = '0;  // Start from row 0
+                            // IMPORTANT: Set busy immediately when starting search
+                            // This prevents the pipeline from proceeding before search completes
+                            searchBusy[p] = TRUE;
+                        end
+                    end
+                end
+
+                FA_SEARCH_READ_ROW: begin
+                    searchBusy[p] = TRUE;
+                    // Tag array read is in progress (1 cycle), advance to check
+                    nextSearchState[p] = FA_SEARCH_CHECK_ROW;
+                end
+
+                FA_SEARCH_CHECK_ROW: begin
+                    searchBusy[p] = TRUE;
+
+                    // Compare tags for all ways in current row
+                    for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                        // Compare using FA tag (full tag including former index bits)
+                        if (tagArrayValidOutTmp[way][p] &&
+                            tagArrayDataOutTmp[way][p] == searchTag[p][DCACHE_TAG_BIT_WIDTH-1:0]) begin
+                            rowHasHit[p] = TRUE;
+                            rowHitWay[p] = way;
+                        end
+                        // Track first invalid slot
+                        if (!tagArrayValidOutTmp[way][p] && !rowHasInvalid[p] && !searchFoundInvalid[p]) begin
+                            rowHasInvalid[p] = TRUE;
+                            rowFirstInvalidWay[p] = way;
+                        end
+                    end
+
+                    // Decide next state
+                    if (rowHasHit[p] || searchFoundHit[p]) begin
+                        // Hit found (either this row or earlier)
+                        nextSearchState[p] = FA_SEARCH_COMPLETE;
+                    end
+                    else if (searchRow[p] == DCACHE_INDEX_NUM - 1) begin
+                        // Last row checked, search complete (miss)
+                        nextSearchState[p] = FA_SEARCH_COMPLETE;
+                    end
+                    else begin
+                        // Continue to next row
+                        nextSearchState[p] = FA_SEARCH_READ_ROW;
+                        nextSearchRow[p] = searchRow[p] + 1;
+                    end
+                end
+
+                FA_SEARCH_COMPLETE: begin
+                    searchComplete[p] = TRUE;
+                    nextSearchState[p] = FA_SEARCH_IDLE;
+                end
+
+                default: begin
+                    nextSearchState[p] = FA_SEARCH_IDLE;
+                end
+            endcase
+        end
 
         //
         // stage:   | ADDR    | D$TAG    | D$DATA   |
@@ -486,50 +662,70 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
 
         // --- Address calculation stage (ADDR, MemoryExecutionStage).
         // Tag array inputs
+        // For FA search: Use searchRow instead of address-derived index during search
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             portIn = port.cacheArrayInSel[p];
             port.tagArrayWE[p]       = muxIn[ portIn ].tagWE;
             port.tagArrayWriteWay[p] = muxIn[ portIn ].evictWay;
-            port.tagArrayIndexIn[p]  = muxIn[ portIn ].indexIn;
             port.tagArrayDataIn[p]   = muxIn[ portIn ].tagDataIn;
             port.tagArrayValidIn[p]  = muxIn[ portIn ].tagValidIn;
+
+            // FA Search: Override index to iterate through all rows
+            if (searchState[p] == FA_SEARCH_READ_ROW || searchState[p] == FA_SEARCH_CHECK_ROW) begin
+                // During search, use the search row counter
+                port.tagArrayIndexIn[p] = searchRow[p];
+            end
+            else begin
+                // Normal operation (MSHR writes, etc.) use address-derived index
+                port.tagArrayIndexIn[p] = muxIn[ portIn ].indexIn;
+            end
         end
 
         // --- Tag access stage (D$TAG, MemoryTagAccessStage).
-        tagArrayDataOutTmp = port.tagArrayDataOut;
-        tagArrayValidOutTmp = port.tagArrayValidOut;
+        // (tagArrayDataOutTmp and tagArrayValidOutTmp are assigned early, before FA search FSM)
+
+        // Pre-compute MSHR FA tags (once, not in nested loop)
+        for (int m = 0; m < MSHR_NUM; m++) begin
+            mshrFaTag[m] = ToFaTag(port.mshrAddr[m]);
+        end
 
         // Hit/miss detection
+        // For FA: LSU ports use search results, MSHR ports use direct comparison
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             mshrConflict[p] = FALSE;
             mshrReadHit[p] = FALSE;
             mshrAddrHit[p] = FALSE;
             mshrAddrHitMSHRID[p] = '0;
             mshrReadData[p] = '0;
+
+            // Pre-compute request FA tag for this port
+            reqFaTag[p] = ToFaTag({muxInReg[p].tagDataIn, muxInReg[p].indexIn, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}});
+
+            // MSHR conflict detection
+            // For FA: Compare full address (tag+index combined), not just index
             for (int m = 0; m < MSHR_NUM; m++) begin
-                if (port.mshrValid[m] &&
-                    muxInReg[p].indexIn == FaToIndexPartFromFullAddr(port.mshrAddr[m])
-                ) begin
+                if (port.mshrValid[m] && reqFaTag[p] == mshrFaTag[m]) begin
                     mshrConflict[p] = TRUE;
 
                     // When request addr hits mshr,
                     // 1. the mshr allocator load must bypass data from MSHR,
                     // 2. other loads can bypass data from MSHR if possible.
-                    if (muxInReg[p].tagDataIn == FaToTagPartFromFullAddr(port.mshrAddr[m])) begin
-                        // To bypass data from MSHR.
-                        if (port.mshrPhase[m] >= MSHR_PHASE_MISS_WRITE_CACHE_REQUEST) begin
-                        //if (port.mshrPhase[m] >= MSHR_PHASE_MISS_WRITE_CACHE_REQUEST) begin
-                            mshrReadHit[p] = TRUE;
-                        end
-                        mshrAddrHit[p] = TRUE;
-                        mshrAddrHitMSHRID[p] = m;
-                        mshrReadData[p] = portMSHRData[m];
+                    // To bypass data from MSHR.
+                    if (port.mshrPhase[m] >= MSHR_PHASE_MISS_WRITE_CACHE_REQUEST) begin
+                        mshrReadHit[p] = TRUE;
                     end
+                    mshrAddrHit[p] = TRUE;
+                    mshrAddrHitMSHRID[p] = m;
+                    mshrReadData[p] = portMSHRData[m];
                 end
             end
 
             repHitWay[p] = '0;
             repIsHit[p] = FALSE;
+
+            // DIAGNOSTIC: Temporarily use single-cycle comparison for ALL ports
+            // This bypasses FA search to verify rest of code works correctly
+            // TODO: Re-enable FA search once pipeline integration is fixed
             for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
                 tagHit[way][p] =
                     (tagArrayDataOutTmp[way][p] == muxInReg[p].tagDataIn) &&
@@ -558,33 +754,58 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
 
 
         // Data array inputs
+        // For FA: Use search hit row for data access when search found a hit
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             port.dataArrayDataIn[p]    = muxInReg[p].dataDataIn;
             port.dataArrayDirtyIn[p]   = muxInReg[p].dataDirtyIn;
             port.dataArrayWriteWay[p]  = muxInReg[p].tagWE ? muxInReg[p].evictWay : repHitWay[p];
 
-            // If dataArrayDoesReadEvictedWay is valid, instead of a way of dataArrayReadWay, 
+            // If dataArrayDoesReadEvictedWay is valid, instead of a way of dataArrayReadWay,
             // a way specified by a replacement algorithm is read for eviction.
             port.dataArrayDoesReadEvictedWay[p] = muxInReg[p].isVictimEviction;
             port.dataArrayReadWay[p] = repHitWay[p];
-            
+
             port.dataArrayByteWE_In[p] = muxInReg[p].dataByteWE;
             port.dataArrayWE[p] =
                 muxInReg[p].dataWE || (muxInReg[p].dataWE_OnTagHit && repIsHit[p]);
-            port.dataArrayIndexIn[p]   = muxInReg[p].indexIn;
+
+            // FA Search: Use search hit row for data access
+            if (p < DCACHE_LSU_PORT_NUM && searchComplete[p] && searchFoundHit[p]) begin
+                // For FA hit, use the row where hit was found
+                port.dataArrayIndexIn[p] = searchHitRow[p];
+            end
+            else begin
+                // Normal operation (MSHR, or FA miss, or non-search)
+                port.dataArrayIndexIn[p] = muxInReg[p].indexIn;
+            end
         end
 
-        // 置き換え情報の更新
+        // 置き換え情報の更新 (Replacement info update)
+        // For FA: Use search hit row for LRU update when FA hit
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             isReplSameIndex[p] = FALSE;
 
+            // Determine the actual index being used for this port
+            if (p < DCACHE_LSU_PORT_NUM && searchComplete[p] && searchFoundHit[p]) begin
+                replActualIndex[p] = searchHitRow[p];
+            end
+            else begin
+                replActualIndex[p] = muxInReg[p].indexIn;
+            end
+
             for (int i = 0; i < p; i++) begin
-                if (muxInReg[i].indexIn == muxInReg[p].indexIn) begin
+                if (i < DCACHE_LSU_PORT_NUM && searchComplete[i] && searchFoundHit[i]) begin
+                    replOtherIndex[i] = searchHitRow[i];
+                end
+                else begin
+                    replOtherIndex[i] = muxInReg[i].indexIn;
+                end
+                if (replOtherIndex[i] == replActualIndex[p]) begin
                     isReplSameIndex[p] = TRUE;
                 end
             end
 
-            port.replArrayIndexIn[p] = muxInReg[p].indexIn;
+            port.replArrayIndexIn[p] = replActualIndex[p];
             port.replArrayDataIn[p] = 0;
             if (isReplSameIndex[p]) begin
                 port.replArrayWE[p] = FALSE;
@@ -625,6 +846,9 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
             port.lsuMuxTagOut[r] = muxTagOut[r];
             port.lsuMuxDataOut[r] = muxDataOut[r];
+            // DIAGNOSTIC: FA Search disabled, always report not busy
+            // port.faSearchBusy[r] = searchBusy[r];
+            port.faSearchBusy[r] = FALSE;
         end
         for (int r = 0; r < MSHR_NUM; r++) begin
             port.mshrCacheMuxTagOut[r] = muxTagOut[r + DCACHE_LSU_PORT_NUM];
@@ -978,6 +1202,8 @@ module FaDCache(
             dcWriteReqReg <= '0;
         end
         else begin
+            // Original: update lsuCacheGrtReg every cycle
+            // (FA search disabled, so no need to hold during search)
             lsuCacheGrtReg <= port.lsuCacheGrt;
 
             for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
@@ -1227,10 +1453,13 @@ module FaDCache(
         port.lsuCacheGrtReg = lsuCacheGrtReg;
 
         // Output control signals
+        // For FA cache: dcReadBusy when MSHR conflict OR when FA search is in progress
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
-            lsu.dcReadBusy[i] = mshrConflict[i];
+            lsu.dcReadBusy[i] = mshrConflict[i] || port.faSearchBusy[i];
         end
-        lsu.dcWriteBusy = mshrConflict[DCACHE_LSU_WRITE_PORT_BEGIN];
+        // For writes, also stall during FA search
+        lsu.dcWriteBusy = mshrConflict[DCACHE_LSU_WRITE_PORT_BEGIN] ||
+                          port.faSearchBusy[DCACHE_LSU_WRITE_PORT_BEGIN];
 
         // MSHR addr/data hit and data signals for MemoryAccessBackend
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin

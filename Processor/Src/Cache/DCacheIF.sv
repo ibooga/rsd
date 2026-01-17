@@ -124,6 +124,10 @@ input
     logic flushComplete;
     logic mshrFlushComplete;
 
+    // FA Search busy signal (for fully-associative cache mode)
+    // When TRUE, the FA search is in progress and results are not yet valid
+    logic faSearchBusy[DCACHE_LSU_PORT_NUM];
+
     modport DCacheController(
     input
         clk,
@@ -192,7 +196,8 @@ input
         dataArrayDoesReadEvictedWay,
         replArrayWE,
         replArrayIndexIn,
-        replArrayDataIn
+        replArrayDataIn,
+        faSearchBusy
     );
 
 
@@ -298,6 +303,7 @@ input
         mshrPhase,
         dcFlushReqAck,
         dcFlushComplete,
+        faSearchBusy,
     output
         lsuCacheReq,
         lsuMuxIn,

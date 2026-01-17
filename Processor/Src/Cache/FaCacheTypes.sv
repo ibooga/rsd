@@ -36,11 +36,18 @@ package FaCacheTypes;
     typedef DCacheWayPath FaDCacheWayPath;
     
     // Search State Machine
-    typedef enum logic [1:0] {
-        FA_SEARCH_IDLE,
-        FA_SEARCH_ACTIVE,
-        FA_SEARCH_WRITE_BACK // If we need a state for writing?
+    // Sequential row search for fully-associative lookup
+    typedef enum logic [2:0] {
+        FA_SEARCH_IDLE       = 3'b000,  // Waiting for search request
+        FA_SEARCH_READ_ROW   = 3'b001,  // Reading tags from current row
+        FA_SEARCH_CHECK_ROW  = 3'b010,  // Comparing tags (combinational), then advance or complete
+        FA_SEARCH_COMPLETE   = 3'b011   // Search finished (hit or miss)
     } FaSearchState;
+
+    // Total number of cache entries (for eviction pointer)
+    localparam FA_DCACHE_ENTRY_NUM = DCACHE_WAY_NUM * DCACHE_INDEX_NUM;
+    localparam FA_DCACHE_ENTRY_BIT_WIDTH = (FA_DCACHE_ENTRY_NUM > 1) ? $clog2(FA_DCACHE_ENTRY_NUM) : 1;
+    typedef logic [FA_DCACHE_ENTRY_BIT_WIDTH-1:0] FaDCacheEntryPath;
 
     // Helper functions
     function automatic FaDCacheTagPath ToFaTag(input PhyAddrPath addr);
