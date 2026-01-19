@@ -130,6 +130,16 @@ module MemoryExecutionStage(
                 !stall && !clear && pipeReg[i].valid && regValid[i] && !flush[i] &&
                 (memOpInfo[i].opType inside { MEM_MOP_TYPE_LOAD });
 
+`ifdef RSD_FUNCTIONAL_SIMULATION
+            // Debug: trace dcReadReq generation
+            // Print for ANY load instruction, even if valid is FALSE
+            if (memOpInfo[i].opType inside { MEM_MOP_TYPE_LOAD }) begin
+                $display("MEMEXEC_LOAD[%0d]: stall=%b, clear=%b, valid=%b, regValid=%b, flush=%b, dcReadReq=%b, addr=0x%h",
+                    i, stall, clear, pipeReg[i].valid, regValid[i], flush[i],
+                    loadStoreUnit.dcReadReq[i], phyAddrOut[i]);
+            end
+`endif
+
             //loadStoreUnit.dcReadAddr[i] = addrOut[i];
             loadStoreUnit.dcReadAddr[i] = phyAddrOut[i];
 

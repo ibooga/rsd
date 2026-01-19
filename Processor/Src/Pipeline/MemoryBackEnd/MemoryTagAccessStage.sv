@@ -113,6 +113,13 @@ module MemoryTagAccessStage(
                             ldIqData[i].activeListPtr
                         );
             ldUpdate[i]  = ldPipeReg[i].valid && !stall && !clear && !ldFlush[i];
+`ifdef RSD_FUNCTIONAL_SIMULATION
+            // Debug: trace pipeline state
+            if (ldPipeReg[i].valid) begin
+                $display("MTAG_PIPE[%0d]: valid=%b, stall=%b, clear=%b, flush=%b, ldUpdate=%b",
+                    i, ldPipeReg[i].valid, stall, clear, ldFlush[i], ldUpdate[i]);
+            end
+`endif
             isLoad[i] = ( ldIqData[i].memOpInfo.opType == MEM_MOP_TYPE_LOAD );
             isCSR[i] = ( ldIqData[i].memOpInfo.opType == MEM_MOP_TYPE_CSR );
             isENV[i] = ( ldIqData[i].memOpInfo.opType == MEM_MOP_TYPE_ENV );
@@ -153,8 +160,28 @@ module MemoryTagAccessStage(
 
             // Set MSHR id if the load instruction allocated a MSHR entry.
             if (ldIqData[i].hasAllocatedMSHR) begin
-                ldRecordData[i].hasAllocatedMSHR = ldIqData[i].hasAllocatedMSHR;
-                ldRecordData[i].mshrID = ldIqData[i].mshrID;
+                // BUG FIX: IQ says we had MSHR, but we must verify the MSHR address still matches.
+                // In FA cache, the MSHR could have been invalidated and reused for a different address.
+                // If MSHR address doesn't match, clear hasAllocatedMSHR so load can use dcReadHit path.
+                if (i < LOAD_ISSUE_WIDTH && loadStoreUnit.mshrAddrHit[i]) begin
+                    // MSHR address matches - keep the allocation
+                    ldRecordData[i].hasAllocatedMSHR = TRUE;
+                    ldRecordData[i].mshrID = ldIqData[i].mshrID;
+                end
+                else if (i < LOAD_ISSUE_WIDTH && !loadStoreUnit.mshrAddrHit[i]) begin
+                    // MSHR address doesn't match anymore - MSHR was reused for different address
+                    // Clear the flag so load can use dcReadHit path or trigger new MSHR allocation
+`ifdef RSD_FUNCTIONAL_SIMULATION
+                    $display("MSHR_ADDR_MISMATCH_CLEAR[%0d]: IQ had hasAllocMSHR=1 but mshrAddrHit=0 -> clearing flag", i);
+`endif
+                    ldRecordData[i].hasAllocatedMSHR = FALSE;
+                    ldRecordData[i].mshrID = '0;
+                end
+                else begin
+                    // Non-load port - keep original behavior
+                    ldRecordData[i].hasAllocatedMSHR = ldIqData[i].hasAllocatedMSHR;
+                    ldRecordData[i].mshrID = ldIqData[i].mshrID;
+                end
 
                 // 前回実行時に MSHR を確保したがリプレイ時に SQ からのフォワードミスが発生した場合
                 // MSHR を手放さないと先行するストアがコミットできずデッドロックする
@@ -179,6 +206,9 @@ module MemoryTagAccessStage(
                         ldMSHR_EntryID[i] = loadStoreUnit.loadMSHRID[i];
                     end
                     else if (loadStoreUnit.mshrAddrHit[i]) begin
+                        // Load hits an existing MSHR (may be replayed load or coalesced load)
+                        // Set hasAllocatedMSHR so it can signal makeMSHRCanBeInvalidDirect
+                        ldRecordData[i].hasAllocatedMSHR = TRUE;
                         ldRecordData[i].mshrID = loadStoreUnit.mshrAddrHitMSHRID[i];
                         // MSHR Hit?
                         ldMSHR_Hit[i] = loadStoreUnit.mshrReadHit[i];
@@ -198,13 +228,34 @@ module MemoryTagAccessStage(
 
 `ifdef RSD_ENABLE_REISSUE_ON_CACHE_MISS
             if (isLoad[i]) begin
+`ifdef RSD_FUNCTIONAL_SIMULATION
+                // Debug: trace which branch is taken for loads
+                if (ldPipeReg[i].valid) begin
+                    $display("LOAD_BRANCH_CHECK[%0d]: storeLoadFwd=%b, hasAllocMSHR=%b, mshrReadHit=%b, dcReadHit=%b, iqHasAllocMSHR=%b, lsuHasAllocMSHR=%b, mshrAddrHit=%b",
+                        i, loadStoreUnit.storeLoadForwarded[i], ldRecordData[i].hasAllocatedMSHR,
+                        loadStoreUnit.mshrReadHit[i], loadStoreUnit.dcReadHit[i],
+                        ldIqData[i].hasAllocatedMSHR, loadStoreUnit.loadHasAllocatedMSHR[i],
+                        loadStoreUnit.mshrAddrHit[i]);
+                end
+`endif
                 if (loadStoreUnit.storeLoadForwarded[i]) begin
                     ldRegValid[i] = ldPipeReg[i].regValid;
                 end
-                else if (ldRecordData[i].hasAllocatedMSHR) begin
-                    // When the load has allocated an MSHR entry,
+                else if (ldRecordData[i].hasAllocatedMSHR && loadStoreUnit.mshrAddrHit[i]) begin
+                    // When the load has allocated an MSHR entry AND the MSHR address matches,
                     // The data will come from MSHR.
+                    // BUG FIX: In FA cache, MSHR address might not match (e.g., MSHR was
+                    // invalidated and reused). In that case, fall through to dcReadHit check.
                     ldRegValid[i] = loadStoreUnit.mshrReadHit[i] ? ldPipeReg[i].regValid : FALSE;
+                end
+                else if (ldRecordData[i].hasAllocatedMSHR && !loadStoreUnit.mshrAddrHit[i] && loadStoreUnit.dcReadHit[i]) begin
+                    // BUG FIX: Load had allocated MSHR, but MSHR address doesn't match anymore
+                    // (MSHR was invalidated/reused). However, the data is now in cache (dcReadHit=1).
+                    // Use the cache data instead of waiting for MSHR.
+`ifdef RSD_FUNCTIONAL_SIMULATION
+                    $display("MSHR_ADDR_MISMATCH_CACHE_HIT[%0d]: hasAllocMSHR=1, mshrAddrHit=0, dcReadHit=1 -> using cache data", i);
+`endif
+                    ldRegValid[i] = ldPipeReg[i].regValid;
                 end
                 else if (loadStoreUnit.mshrReadHit[i]) begin
                     ldRegValid[i] = ldPipeReg[i].regValid;
@@ -212,6 +263,10 @@ module MemoryTagAccessStage(
                 else begin
                     // The consumers of a missed load is invalidate.
                     ldRegValid[i] = loadStoreUnit.dcReadHit[i] ? ldPipeReg[i].regValid : FALSE;
+`ifdef RSD_FUNCTIONAL_SIMULATION
+                    $display("DCACHE_HIT_CHECK[%0d]: dcReadHit=%b, regValid=%b, ldRegValid=%b",
+                        i, loadStoreUnit.dcReadHit[i], ldPipeReg[i].regValid, ldRegValid[i]);
+`endif
                 end
             end
             else if (ldRecordData[i].hasAllocatedMSHR) begin
@@ -264,6 +319,12 @@ module MemoryTagAccessStage(
             // 命令の実行結果によって、再フェッチが必要かどうかなどを判定する
             if (!ldUpdate[i] || (ldUpdate[i] && !ldRegValid[i])) begin
                 ldNextStage[i].execState = EXEC_STATE_NOT_FINISHED;
+`ifdef RSD_FUNCTIONAL_SIMULATION
+                if (ldPipeReg[i].valid && isLoad[i]) begin
+                    $display("LOAD_EXEC[%0d]: NOT_FINISHED (ldUpdate=%b, ldRegValid=%b)",
+                        i, ldUpdate[i], ldRegValid[i]);
+                end
+`endif
             end
             else if ( isLoad[i] ) begin
                 // ロードの実行に失敗した場合は、
@@ -275,18 +336,32 @@ module MemoryTagAccessStage(
                     // To wait for the commit of the dependent store instruction, The flush is performed in commit stage.
                     ldNextStage[i].execState =
                         loadStoreUnit.forwardMiss[i] ? EXEC_STATE_STORE_LOAD_FORWARDING_MISS : EXEC_STATE_SUCCESS;
+`ifdef RSD_FUNCTIONAL_SIMULATION
+                    $display("LOAD_EXEC[%0d]: FORWARDED (forwardMiss=%b)", i, loadStoreUnit.forwardMiss[i]);
+`endif
                 end
                 else if (ldRecordData[i].hasAllocatedMSHR) begin
                     ldNextStage[i].execState =
                             loadStoreUnit.mshrReadHit[i] ? EXEC_STATE_SUCCESS : EXEC_STATE_REFETCH_THIS;
+`ifdef RSD_FUNCTIONAL_SIMULATION
+                    $display("LOAD_EXEC[%0d]: hasAllocatedMSHR (mshrReadHit=%b)", i, loadStoreUnit.mshrReadHit[i]);
+`endif
                 end
                 else if (loadStoreUnit.mshrReadHit[i]) begin
                     ldNextStage[i].execState = EXEC_STATE_SUCCESS;
+`ifdef RSD_FUNCTIONAL_SIMULATION
+                    $display("LOAD_EXEC[%0d]: mshrReadHit (SUCCESS)", i);
+`endif
                 end
                 else begin
                     // DCache
                     ldNextStage[i].execState =
                         loadStoreUnit.dcReadHit[i] ? EXEC_STATE_SUCCESS : EXEC_STATE_REFETCH_THIS;
+`ifdef RSD_FUNCTIONAL_SIMULATION
+                    $display("LOAD_EXEC[%0d]: DCache (dcReadHit=%b, execState=%s)",
+                        i, loadStoreUnit.dcReadHit[i],
+                        loadStoreUnit.dcReadHit[i] ? "SUCCESS" : "REFETCH");
+`endif
                 end
             end
             else if (ldRecordData[i].hasAllocatedMSHR) begin

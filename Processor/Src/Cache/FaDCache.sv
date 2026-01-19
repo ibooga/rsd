@@ -143,6 +143,13 @@ FaTreeLRU_CalcWriteEnable(logic weIn, DCacheWayPath way);
     return we;
 endfunction
 
+// ============================================================
+// Global victim selection for fully-associative cache
+// Uses Invalid-First + Random replacement policy:
+// - Always prefer invalid entries as victims
+// - When all entries valid, use random selection via LFSR
+// ============================================================
+
 //
 // Controller to handle the state of DCache.
 //
@@ -345,14 +352,15 @@ module FaDCacheArrayPortArbiter(DCacheIF.DCacheArrayPortArbiter port);
             req[r + DCACHE_LSU_PORT_NUM] = port.mshrCacheReq[r];
         end
 
-        // Compute faSearchAnyActive - TRUE if any port is doing FA search
+        // Compute faSearchAnyActive - TRUE if any physical port is doing FA search
+        // Use faSearchBusyPhysical which is indexed by physical port number
         faSearchAnyActive = FALSE;
-        for (int p = 0; p < DCACHE_LSU_PORT_NUM; p++) begin
-            faSearchAnyActive = faSearchAnyActive || port.faSearchBusy[p];
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            faSearchAnyActive = faSearchAnyActive || port.faSearchBusyPhysical[p];
         end
 
         // Arbitrate
-        // Skip ports doing FA search (faSearchBusy is based on registered FSM state).
+        // Skip ports doing FA search (faSearchBusyPhysical is based on registered FSM state).
         // Block ALL LSU requests when ANY FA search is in progress.
         // This ensures only one FA search runs at a time, keeping a port available for MSHR.
         lsuGrantedThisCycle = FALSE;
@@ -361,8 +369,9 @@ module FaDCacheArrayPortArbiter(DCacheIF.DCacheArrayPortArbiter port);
             cacheArrayInGrant[p] = FALSE;
             cacheArrayInSel[p] = '0;
 
-            // Skip ports doing FA search - don't overwrite muxInReg
-            if (port.faSearchBusy[p]) begin
+            // Skip physical ports doing FA search - don't overwrite muxInReg
+            // Use faSearchBusyPhysical which is indexed by physical port number
+            if (port.faSearchBusyPhysical[p]) begin
                 // Skip this port, continue to next
             end
             else begin
@@ -390,6 +399,15 @@ module FaDCacheArrayPortArbiter(DCacheIF.DCacheArrayPortArbiter port);
         port.cacheArrayInSel = cacheArrayInSel;
         port.cacheArrayInGrant = cacheArrayInGrant;
         port.cacheArrayOutSel = cacheArrayOutSel;
+
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+        if (port.lsuCacheReq[0] || port.lsuCacheReq[1] || faSearchAnyActive) begin
+            $display("ARBITER t=%0t: lsuReq[0]=%b, lsuReq[1]=%b, faSearchAnyAct=%b, faBusyPhys[0]=%b, faBusyPhys[1]=%b, grant[0]=%b, grant[1]=%b",
+                $time, port.lsuCacheReq[0], port.lsuCacheReq[1], faSearchAnyActive,
+                port.faSearchBusyPhysical[0], port.faSearchBusyPhysical[1],
+                grant[0], grant[1]);
+        end
+`endif
 
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
             port.lsuCacheGrt[r] = grant[r];
@@ -461,6 +479,10 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
     FaSearchState searchState[DCACHE_ARRAY_PORT_NUM];
     FaSearchState nextSearchState[DCACHE_ARRAY_PORT_NUM];
 
+    // Flag: TRUE in the cycle after FA search completes (COMPLETE->IDLE transition)
+    // Used to allow new requests to be captured after search completes
+    logic faSearchJustCompleted[DCACHE_ARRAY_PORT_NUM];
+
     // Current row being searched
     DCacheIndexPath searchRow[DCACHE_ARRAY_PORT_NUM];
     DCacheIndexPath nextSearchRow[DCACHE_ARRAY_PORT_NUM];
@@ -482,11 +504,19 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
     logic searchBusy[DCACHE_ARRAY_PORT_NUM];
     logic searchComplete[DCACHE_ARRAY_PORT_NUM];
 
+    // Flag to track cached hit shortcut (IDLE -> COMPLETE)
+    // When TRUE, COMPLETE state needs to signal searchComplete
+    logic cachedHitPending[DCACHE_ARRAY_PORT_NUM];
+
     // Combinational signals for current row comparison
     logic rowHasHit[DCACHE_ARRAY_PORT_NUM];
     DCacheWayPath rowHitWay[DCACHE_ARRAY_PORT_NUM];
     logic rowHasInvalid[DCACHE_ARRAY_PORT_NUM];
     DCacheWayPath rowFirstInvalidWay[DCACHE_ARRAY_PORT_NUM];
+
+    // FA hit detection: combines rowHasHit (current row) and searchFoundHit (earlier row)
+    logic faHit[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath faHitWay[DCACHE_ARRAY_PORT_NUM];
 
     // Variables for replacement index computation (declared here since Verilator
     // doesn't support variable declarations inside always_comb for loops)
@@ -497,14 +527,42 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
     FaDCacheTagPath reqFaTag[DCACHE_ARRAY_PORT_NUM];
     FaDCacheTagPath mshrFaTag[MSHR_NUM];
 
-    always_ff @(posedge port.clk) begin
+    // Debug cycle counter
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+    int debugCycleCount = 0;
+`endif
 
+    always_ff @(posedge port.clk) begin
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+        debugCycleCount <= debugCycleCount + 1;
+`endif
 
         for (int i = 0; i < DCACHE_ARRAY_PORT_NUM; i++) begin
             if (port.rst) begin
                 portInRegTagStg[i] <= '0;
                 muxInReg[i] <= '0;
                 portInRegGrantTagStg[i] <= FALSE;
+            end
+            else if (searchState[i] == FA_SEARCH_READ_ROW || searchState[i] == FA_SEARCH_CHECK_ROW ||
+                     searchState[i] == FA_SEARCH_COMPLETE) begin
+                // Hold requester info during ENTIRE FA search including COMPLETE state
+                // COMPLETE is when we deliver results and check mshrAddrHit - must have
+                // correct request address in muxInReg for the comparison!
+            end
+            else if (searchState[i] == FA_SEARCH_IDLE &&
+                     portInRegGrantTagStg[i] &&
+                     portInRegTagStg[i] < DCACHE_LSU_PORT_NUM &&
+                     !muxInReg[i].tagWE && !muxInReg[i].isVictimEviction && !muxInReg[i].isFlushReq &&
+                     !faSearchJustCompleted[i]) begin
+                // BUG FIX: Also check faSearchJustCompleted[i].
+                // After FA search completes (COMPLETE->IDLE), the old grant is "consumed"
+                // and should not trigger this hold. Allow new requests to be captured.
+                // BUG FIX: Hold the registered grant while in IDLE until the FSM can
+                // process it and transition. Without this, the grant can be overwritten
+                // with 0 before the FSM sees it, because:
+                // Cycle N: arbiter grants, register updated at end of cycle
+                // Cycle N+1: FSM in IDLE (not READ_ROW/CHECK_ROW), old condition clears grant
+                // This prevents the grant from being lost.
             end
             else begin
                 portInRegTagStg[i] <= port.cacheArrayInSel[i];
@@ -518,6 +576,16 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             if (port.rst) begin
                 portOutRegTagStg[i] <= '0;
                 portOutRegDataStg[i] <= '0;
+            end
+            else if (i < DCACHE_LSU_PORT_NUM &&
+                     (searchState[portOutRegTagStg[i]] == FA_SEARCH_READ_ROW ||
+                      searchState[portOutRegTagStg[i]] == FA_SEARCH_CHECK_ROW ||
+                      searchState[portOutRegTagStg[i]] == FA_SEARCH_COMPLETE)) begin
+                // Hold requester-to-port mapping during ENTIRE FA search including COMPLETE
+                // COMPLETE state is when data becomes ready - we MUST hold the mapping!
+                // Only LSU requesters (0=load, 1=store) do FA search
+                // portOutRegDataStg continues to track portOutRegTagStg (which is held)
+                portOutRegDataStg[i] <= portOutRegTagStg[i];
             end
             else begin
                 portOutRegTagStg[i] <= port.cacheArrayOutSel[i];
@@ -539,36 +607,109 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
                 searchFoundInvalid[p] <= FALSE;
                 searchFirstInvalidRow[p] <= '0;
                 searchFirstInvalidWay[p] <= '0;
+                cachedHitPending[p] <= FALSE;  // Track if we need to signal in COMPLETE
+                faSearchJustCompleted[p] <= FALSE;
             end
             else begin
+                // Track when FA search just completed (COMPLETE->IDLE transition)
+                // This flag is TRUE for one cycle after COMPLETE, allowing new requests
+                // to be captured even if portInRegGrantTagStg is still TRUE from old grant
+                if (searchState[p] == FA_SEARCH_COMPLETE && nextSearchState[p] == FA_SEARCH_IDLE) begin
+                    faSearchJustCompleted[p] <= TRUE;
+                end
+                else begin
+                    faSearchJustCompleted[p] <= FALSE;
+                end
+
                 searchState[p] <= nextSearchState[p];
                 searchRow[p] <= nextSearchRow[p];
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                // Debug: trace state update in sequential block (unconditionally for p=0)
+                if (p == 0) begin
+                    $display("FA_SEQ[%0d] cycle=%0d: curState=%0d, nextState=%0d",
+                        p, debugCycleCount, searchState[p], nextSearchState[p]);
+                end
+`endif
 
-                // Capture search tag when starting a new search
+                // Capture search tag when starting a new search (different address)
+                // Also clear cached results since this is a NEW address
                 if (searchState[p] == FA_SEARCH_IDLE && nextSearchState[p] == FA_SEARCH_READ_ROW) begin
                     // Use the full FA tag (includes former index bits)
                     searchTag[p] <= ToFaTag({muxInReg[p].tagDataIn, muxInReg[p].indexIn, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}});
+                    // Clear cached results - this is a NEW search (different address)
+                    // Note: If same address with cached hit, we go to COMPLETE not READ_ROW
+                    searchFoundHit[p] <= FALSE;
+                    searchFoundInvalid[p] <= FALSE;
                 end
 
-                // Update hit result when hit found in current row
-                if (searchState[p] == FA_SEARCH_CHECK_ROW && rowHasHit[p] && !searchFoundHit[p]) begin
+                // Clear stale cached hit when current request is for a DIFFERENT address
+                // This prevents deadlock when:
+                // 1. A load hits at address A, setting searchFoundHit=TRUE with searchTag=A
+                // 2. A new load requests address B (B != A)
+                // 3. The cached hit check fails (addresses don't match)
+                // 4. The arbiter doesn't grant (MSHR has priority)
+                // 5. Without this fix, searchFoundHit stays TRUE forever with stale searchTag=A
+                // The fix: Clear searchFoundHit when we detect a stale cached hit, so the
+                // next cycle can grant a fresh search for the new address.
+                if (p == DCACHE_LSU_READ_PORT_BEGIN &&
+                    searchState[p] == FA_SEARCH_IDLE &&
+                    searchFoundHit[p] &&
+                    port.dcReadReqRaw[0]) begin
+                    // Compute current request tag
+                    logic [FA_DCACHE_TAG_BIT_WIDTH-1:0] currTag;
+                    currTag = ToFaTag({port.lsuMuxIn[DCACHE_LSU_READ_PORT_BEGIN].tagDataIn,
+                                      port.lsuMuxIn[DCACHE_LSU_READ_PORT_BEGIN].indexIn,
+                                      {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}});
+                    // If current request is for a DIFFERENT address, clear stale cached hit
+                    if (currTag != searchTag[p]) begin
+                        searchFoundHit[p] <= FALSE;
+                        searchFoundInvalid[p] <= FALSE;
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                        $display("CLEAR_STALE_HIT[%0d]: currTag=0x%h != searchTag=0x%h, clearing cached hit",
+                            p, currTag, searchTag[p]);
+`endif
+                    end
+                end
+
+                // Update hit result when hit found in current row (either READ_ROW or CHECK_ROW)
+                if ((searchState[p] == FA_SEARCH_READ_ROW || searchState[p] == FA_SEARCH_CHECK_ROW) &&
+                    rowHasHit[p] && !searchFoundHit[p]) begin
                     searchFoundHit[p] <= TRUE;
                     searchHitRow[p] <= searchRow[p];
                     searchHitWay[p] <= rowHitWay[p];
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                    $display("SEARCH_HIT_UPDATE[%0d]: state=%0d, row=%0d, way=%0d, tag=0x%h",
+                        p, searchState[p], searchRow[p], rowHitWay[p], searchTag[p]);
+`endif
                 end
 
-                // Track first invalid slot found
-                if (searchState[p] == FA_SEARCH_CHECK_ROW && rowHasInvalid[p] && !searchFoundInvalid[p]) begin
+                // Track first invalid slot found (either READ_ROW or CHECK_ROW)
+                if ((searchState[p] == FA_SEARCH_READ_ROW || searchState[p] == FA_SEARCH_CHECK_ROW) &&
+                    rowHasInvalid[p] && !searchFoundInvalid[p]) begin
                     searchFoundInvalid[p] <= TRUE;
                     searchFirstInvalidRow[p] <= searchRow[p];
                     searchFirstInvalidWay[p] <= rowFirstInvalidWay[p];
                 end
 
-                // Clear results when search completes and returns to idle
-                if (searchState[p] == FA_SEARCH_COMPLETE && nextSearchState[p] == FA_SEARCH_IDLE) begin
-                    searchFoundHit[p] <= FALSE;
-                    searchFoundInvalid[p] <= FALSE;
+                // Track cached hit shortcut: IDLE -> COMPLETE (skipping READ_ROW)
+                // Set when going IDLE -> COMPLETE with cached hit (searchFoundHit already TRUE)
+                // Clear when going COMPLETE -> IDLE or when starting new search
+                if (searchState[p] == FA_SEARCH_IDLE && nextSearchState[p] == FA_SEARCH_COMPLETE) begin
+                    // Going IDLE -> COMPLETE = cached hit shortcut
+                    cachedHitPending[p] <= TRUE;
                 end
+                else if (searchState[p] == FA_SEARCH_COMPLETE && nextSearchState[p] == FA_SEARCH_IDLE) begin
+                    // Going COMPLETE -> IDLE = clear the flag
+                    cachedHitPending[p] <= FALSE;
+                end
+                else if (searchState[p] == FA_SEARCH_IDLE && nextSearchState[p] == FA_SEARCH_READ_ROW) begin
+                    // Starting new search = clear the flag
+                    cachedHitPending[p] <= FALSE;
+                end
+
+                // NOTE: Do NOT clear searchFoundHit when COMPLETE -> IDLE!
+                // Keep it valid so replayed loads with same address can use cached result.
+                // It will be cleared when a NEW search with DIFFERENT address starts (above).
             end
         end
     end
@@ -596,6 +737,46 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
         // FA Search FSM Next-State Logic
         // =====================================================================
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            // Local variable for cached hit detection (computed at loop start)
+            logic [FA_DCACHE_TAG_BIT_WIDTH-1:0] newFaTag;
+            // Variables for cached hit detection from current LSU request
+            logic [FA_DCACHE_TAG_BIT_WIDTH-1:0] currentReqTag;
+            logic hasPendingLsuReq;
+
+            newFaTag = ToFaTag({muxInReg[p].tagDataIn, muxInReg[p].indexIn, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}});
+
+            // Default: no pending LSU request for cached hit check
+            hasPendingLsuReq = FALSE;
+            currentReqTag = '0;
+
+            // Check for pending load request on this physical port
+            // Physical port 0 handles load requests (DCACHE_LSU_READ_PORT_BEGIN = 0)
+            // Use dcReadReqRaw (un-gated) instead of lsuCacheReq (gated by MSHR priority)
+            // This allows cached hit detection even when MSHR has priority for new requests
+            if (p == DCACHE_LSU_READ_PORT_BEGIN && port.dcReadReqRaw[0]) begin
+                // This physical port handles load requests
+                // Compute tag from current load request data in port.lsuMuxIn
+                currentReqTag = ToFaTag({port.lsuMuxIn[DCACHE_LSU_READ_PORT_BEGIN].tagDataIn,
+                                         port.lsuMuxIn[DCACHE_LSU_READ_PORT_BEGIN].indexIn,
+                                         {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}});
+                hasPendingLsuReq = TRUE;
+            end
+
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+            // Debug: trace FA search state machine for port 0
+            if (p == 0 && (searchState[p] != FA_SEARCH_IDLE || port.cacheArrayInGrant[p] || portInRegGrantTagStg[p])) begin
+                $display("FA_FSM[%0d]: state=%0d, grantNow=%b, grantReg=%b, requester=%0d, searchFoundHit=%b, rst=%b",
+                    p, searchState[p], port.cacheArrayInGrant[p], portInRegGrantTagStg[p],
+                    portInRegTagStg[p], searchFoundHit[p], port.rst);
+            end
+            // Debug: trace cached hit detection conditions
+            if (p == 0 && searchFoundHit[p]) begin
+                $display("FA_CACHED_COND[%0d]: hasPendingReq=%b, dcReadReqRaw=%b, foundHit=%b, state=%0d, currentTag=0x%h, searchTag=0x%h, match=%b",
+                    p, hasPendingLsuReq, port.dcReadReqRaw[0], searchFoundHit[p], searchState[p],
+                    currentReqTag, searchTag[p], (currentReqTag == searchTag[p]));
+            end
+`endif
+
             // Default: stay in current state
             nextSearchState[p] = searchState[p];
             nextSearchRow[p] = searchRow[p];
@@ -619,33 +800,166 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
                 FA_SEARCH_IDLE: begin
                     // Start search when registered grant arrives (one cycle after actual grant)
                     // Only LSU ports do FA search, MSHR ports use direct index
-                    if (portInRegGrantTagStg[p] && p < DCACHE_LSU_PORT_NUM) begin
+                    // IMPORTANT: Check portInRegTagStg[p] (requester number) not p (physical port)!
+                    // portInRegTagStg[p] tells which requester (0=load, 1=store, 2+=MSHR) is on this port
+
+                    // ========================================================
+                    // CACHED HIT DETECTION - Check BEFORE grant requirement
+                    // ========================================================
+                    // For cached hits, we can return results without waiting for a new grant
+                    // because we already have the data from a previous search.
+                    // currentReqTag and hasPendingLsuReq were computed at loop start.
+
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                    // Debug: trace cached hit check
+                    if (p == 0 && hasPendingLsuReq && searchFoundHit[p]) begin
+                        $display("FA_CACHED_CHECK[%0d]: currentReqTag=0x%h, searchTag=0x%h, foundHit=%b, match=%b",
+                            p, currentReqTag, searchTag[p], searchFoundHit[p],
+                            (currentReqTag == searchTag[p]));
+                    end
+`endif
+
+                    // CACHED HIT: If there's a pending LSU request that matches
+                    // the cached search result, return hit immediately
+                    if (hasPendingLsuReq && searchFoundHit[p] && (currentReqTag == searchTag[p])) begin
+                        // Same address as cached hit - return cached result immediately!
+                        searchComplete[p] = TRUE;
+                        nextSearchState[p] = FA_SEARCH_IDLE;
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                        $display("FA_SEARCH[%0d]: CACHED HIT (no grant)! tag=0x%h, instant complete", p, currentReqTag);
+`endif
+                    end
+                    // Original path: requires registered grant
+                    else if (portInRegGrantTagStg[p] && portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                        if (p == 0) begin
+                            $display("FA_IDLE[%0d]: grantReg=%b, requester=%0d, tagWE=%b, isVictim=%b, isFlush=%b, newTag=0x%h, oldTag=0x%h, foundHit=%b",
+                                p, portInRegGrantTagStg[p], portInRegTagStg[p],
+                                muxInReg[p].tagWE, muxInReg[p].isVictimEviction, muxInReg[p].isFlushReq,
+                                newFaTag, searchTag[p], searchFoundHit[p]);
+                        end
+`endif
                         // Check if this is a tag read (not a write from MSHR)
                         if (!muxInReg[p].tagWE && !muxInReg[p].isVictimEviction && !muxInReg[p].isFlushReq) begin
-                            nextSearchState[p] = FA_SEARCH_READ_ROW;
-                            nextSearchRow[p] = '0;  // Start from row 0
-                            // Keep busy TRUE during FSM transition
-                            searchBusy[p] = TRUE;
+                            // newFaTag computed at loop start, check for cached hit result
+                            // searchTag[p] holds the tag from the previous search
+                            // searchFoundHit[p] is TRUE if previous search found a hit
+                            //
+                            // For CACHED HIT: Don't require current grant!
+                            // The registered grant proves there was a valid request.
+                            // Due to combinational logic ordering, the arbiter may not have
+                            // computed the new grant yet when the FSM runs. For cached hits,
+                            // we can safely return the result without a new grant.
+
+                            if (newFaTag == searchTag[p] && searchFoundHit[p]) begin
+                                // Same address as cached hit - return cached result immediately!
+                                // This handles replayed loads that hit the same address.
+                                searchComplete[p] = TRUE;
+                                nextSearchState[p] = FA_SEARCH_IDLE;
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                                $display("FA_SEARCH[%0d]: CACHED HIT (with grant)! tag=0x%h, instant complete", p, newFaTag);
+`endif
+                            end
+                            else begin
+                                // New address (different from cached) - start FA search
+                                // The registered grant (portInRegGrantTagStg[p]) proves we have a
+                                // valid request captured in muxInReg[p]. No need to wait for
+                                // another grant - start the search immediately.
+                                nextSearchState[p] = FA_SEARCH_READ_ROW;
+                                nextSearchRow[p] = '0;  // Start from row 0
+                                // Keep busy TRUE during FSM transition
+                                searchBusy[p] = TRUE;
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                                $display("FA_COMB[%0d] cycle=%0d: Starting NEW search nextState=%0d",
+                                    p, debugCycleCount, nextSearchState[p]);
+`endif
+                            end
                         end
                     end
                 end
 
                 FA_SEARCH_READ_ROW: begin
                     searchBusy[p] = TRUE;
-                    // Tag array read is in progress (1 cycle), advance to check
-                    nextSearchState[p] = FA_SEARCH_CHECK_ROW;
-                end
 
-                FA_SEARCH_CHECK_ROW: begin
-                    searchBusy[p] = TRUE;
-
+                    // Tag array output is NOW available (indexed in previous cycle)
+                    // Do comparison immediately - this is MemoryTagAccessStage timing!
                     // Compare tags for all ways in current row
                     for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
                         // Compare stored 18-bit tag with the upper 18 bits of searchTag
                         // searchTag[FA_DCACHE_TAG_BIT_WIDTH-1:DCACHE_INDEX_BIT_WIDTH] extracts addr[21:4]
                         // which matches the 18-bit tag stored in the array
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                        // Debug: trace FA search comparison (only for port 0 to reduce noise)
+                        if (p == 0 && way == 0 && searchRow[p] == 0) begin
+                            $display("FA_SEARCH[%0d] row=%0d: searchTag=0x%h, reconstructed={tag,row}=0x%h",
+                                p, searchRow[p], searchTag[p], {tagArrayDataOutTmp[0][p], searchRow[p]});
+                            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                                $display("  way[%0d]: valid=%b, storedTag=0x%h, reconstructed=0x%h, match=%b",
+                                    w, tagArrayValidOutTmp[w][p], tagArrayDataOutTmp[w][p],
+                                    {tagArrayDataOutTmp[w][p], searchRow[p]},
+                                    ({tagArrayDataOutTmp[w][p], searchRow[p]} == searchTag[p]));
+                            end
+                        end
+`endif
+                        // FA comparison: reconstruct full FA tag from stored tag + row index
+                        // storedTag (18 bits) + row (1 bit) = FA tag (19 bits)
                         if (tagArrayValidOutTmp[way][p] &&
-                            tagArrayDataOutTmp[way][p] == searchTag[p][FA_DCACHE_TAG_BIT_WIDTH-1:DCACHE_INDEX_BIT_WIDTH]) begin
+                            {tagArrayDataOutTmp[way][p], searchRow[p]} == searchTag[p]) begin
+                            rowHasHit[p] = TRUE;
+                            rowHitWay[p] = way;
+                        end
+                        // Track first invalid slot
+                        if (!tagArrayValidOutTmp[way][p] && !rowHasInvalid[p] && !searchFoundInvalid[p]) begin
+                            rowHasInvalid[p] = TRUE;
+                            rowFirstInvalidWay[p] = way;
+                        end
+                    end
+
+                    // Decide next state based on comparison result
+                    if (rowHasHit[p] || searchFoundHit[p]) begin
+                        // Hit found (either this row or earlier)
+                        // Signal completion NOW so dcReadHit is valid in MemoryTagAccessStage
+                        // This is the same cycle as MemTagAccess (READ_ROW), so timing is correct!
+                        searchComplete[p] = TRUE;
+                        nextSearchState[p] = FA_SEARCH_COMPLETE;
+                    end
+                    else if (searchRow[p] == DCACHE_INDEX_NUM - 1) begin
+                        // Last row checked, search complete (miss)
+                        searchComplete[p] = TRUE;  // Signal completion even for miss
+                        nextSearchState[p] = FA_SEARCH_COMPLETE;
+                    end
+                    else begin
+                        // Continue to next row - index next row NOW so output available next cycle
+                        // (handled by tag array index logic using searchRow)
+                        nextSearchState[p] = FA_SEARCH_CHECK_ROW;
+                        nextSearchRow[p] = searchRow[p] + 1;
+                    end
+                end
+
+                FA_SEARCH_CHECK_ROW: begin
+                    // Secondary comparison for multi-row search (row 1+)
+                    // Tag array output from next row is available
+                    searchBusy[p] = TRUE;
+
+                    // Compare tags for all ways in current row
+                    for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                        // Debug: trace FA search comparison (only for port 0 to reduce noise)
+                        if (p == 0 && way == 0) begin
+                            $display("FA_SEARCH[%0d] row=%0d: searchTag=0x%h, reconstructed={tag,row}=0x%h",
+                                p, searchRow[p], searchTag[p], {tagArrayDataOutTmp[0][p], searchRow[p]});
+                            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                                $display("  way[%0d]: valid=%b, storedTag=0x%h, reconstructed=0x%h, match=%b",
+                                    w, tagArrayValidOutTmp[w][p], tagArrayDataOutTmp[w][p],
+                                    {tagArrayDataOutTmp[w][p], searchRow[p]},
+                                    ({tagArrayDataOutTmp[w][p], searchRow[p]} == searchTag[p]));
+                            end
+                        end
+`endif
+                        // FA comparison: reconstruct full FA tag from stored tag + row index
+                        // storedTag (18 bits) + row (1 bit) = FA tag (19 bits)
+                        if (tagArrayValidOutTmp[way][p] &&
+                            {tagArrayDataOutTmp[way][p], searchRow[p]} == searchTag[p]) begin
                             rowHasHit[p] = TRUE;
                             rowHitWay[p] = way;
                         end
@@ -658,22 +972,31 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
 
                     // Decide next state
                     if (rowHasHit[p] || searchFoundHit[p]) begin
-                        // Hit found (either this row or earlier)
+                        // Hit found
+                        searchComplete[p] = TRUE;
                         nextSearchState[p] = FA_SEARCH_COMPLETE;
                     end
                     else if (searchRow[p] == DCACHE_INDEX_NUM - 1) begin
                         // Last row checked, search complete (miss)
+                        searchComplete[p] = TRUE;
                         nextSearchState[p] = FA_SEARCH_COMPLETE;
                     end
                     else begin
                         // Continue to next row
-                        nextSearchState[p] = FA_SEARCH_READ_ROW;
                         nextSearchRow[p] = searchRow[p] + 1;
+                        // Stay in CHECK_ROW for subsequent rows
                     end
                 end
 
                 FA_SEARCH_COMPLETE: begin
-                    searchComplete[p] = TRUE;
+                    searchBusy[p] = TRUE;  // Keep busy to maintain hold on lsuCacheGrtReg
+                    // Signal complete ONLY when:
+                    // 1. It's a miss (!searchFoundHit) - need to signal for MSHR allocation
+                    // 2. It's a cached hit shortcut (cachedHitPending) - data now ready
+                    // For normal hits (via READ_ROW/CHECK_ROW), don't signal again
+                    if (!searchFoundHit[p] || cachedHitPending[p]) begin
+                        searchComplete[p] = TRUE;
+                    end
                     nextSearchState[p] = FA_SEARCH_IDLE;
                 end
 
@@ -681,6 +1004,12 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
                     nextSearchState[p] = FA_SEARCH_IDLE;
                 end
             endcase
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+            // Debug: print final nextSearchState at end of each FSM iteration
+            if (p == 0 && nextSearchState[0] != FA_SEARCH_IDLE) begin
+                $display("FA_COMB_END[%0d] cycle=%0d: nextState=%0d", p, debugCycleCount, nextSearchState[0]);
+            end
+`endif
         end
 
         //
@@ -706,13 +1035,46 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             port.tagArrayValidIn[p]  = muxIn[ portIn ].tagValidIn;
 
             // FA Search: Override index to iterate through all rows
-            if (searchState[p] == FA_SEARCH_READ_ROW || searchState[p] == FA_SEARCH_CHECK_ROW) begin
-                // During search, use the search row counter
-                port.tagArrayIndexIn[p] = searchRow[p];
+            // IMPORTANT: For LSU requests in IDLE state, we need to index row 0 NOW
+            // (when grant is received) so the output is available next cycle (READ_ROW).
+            // This aligns FA search timing with the pipeline (MemTagAccess expects result).
+            // CRITICAL: Only override for LSU requests (portIn < LSU_PORT_NUM), NOT MSHR!
+            // NOTE: Tag array has 1-cycle latency. We must index NEXT row in current cycle
+            // so the data is available for comparison in the NEXT state.
+            if (portIn < DCACHE_LSU_PORT_NUM &&
+                (searchState[p] == FA_SEARCH_READ_ROW || searchState[p] == FA_SEARCH_CHECK_ROW)) begin
+                // During active search (LSU only), index the NEXT row we'll compare
+                // (nextSearchRow is computed in the FSM based on current comparison results)
+                port.tagArrayIndexIn[p] = nextSearchRow[p];
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                if (port.tagArrayWE[p]) begin
+                    $display("TAG_WRITE[%0d]: FA_SEARCH override! portIn=%0d, searchRow=%0d, way=%0d, tag=0x%h",
+                        p, portIn, searchRow[p], port.tagArrayWriteWay[p], port.tagArrayDataIn[p]);
+                end
+`endif
+            end
+            else if (portIn < DCACHE_LSU_PORT_NUM &&
+                     searchState[p] == FA_SEARCH_COMPLETE && portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
+                // COMPLETE state for LSU requests - maintain hit row for data readout
+                // searchHitRow is registered from CHECK_ROW when hit was found
+                // searchRow also holds the row where we transitioned to COMPLETE
+                port.tagArrayIndexIn[p] = searchFoundHit[p] ? searchHitRow[p] : searchRow[p];
+            end
+            else if (searchState[p] == FA_SEARCH_IDLE && port.cacheArrayInGrant[p] &&
+                     port.cacheArrayInSel[p] < DCACHE_LSU_PORT_NUM) begin
+                // LSU request granted in IDLE - start indexing row 0 immediately
+                // This is the same cycle as MemExec, output will be available in READ_ROW (MemTagAccess)
+                port.tagArrayIndexIn[p] = '0;  // Row 0
             end
             else begin
                 // Normal operation (MSHR writes, etc.) use address-derived index
                 port.tagArrayIndexIn[p] = muxIn[ portIn ].indexIn;
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                if (port.tagArrayWE[p] && portIn >= DCACHE_LSU_PORT_NUM) begin
+                    $display("TAG_WRITE[%0d]: MSHR portIn=%0d, index=%0d, way=%0d, tag=0x%h",
+                        p, portIn, muxIn[portIn].indexIn, port.tagArrayWriteWay[p], port.tagArrayDataIn[p]);
+                end
+`endif
             end
         end
 
@@ -740,7 +1102,13 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             // For FA: Compare full address (tag+index combined), not just index
             for (int m = 0; m < MSHR_NUM; m++) begin
                 if (port.mshrValid[m] && reqFaTag[p] == mshrFaTag[m]) begin
-                    mshrConflict[p] = TRUE;
+                    // BUG FIX: Don't set mshrConflict when MSHR is at MISS_HANDLING_COMPLETE (phase 18).
+                    // At this phase, data is already in cache and load should access cache directly.
+                    // Setting mshrConflict here would cause deadlock: load can't access cache,
+                    // MSHR can't become invalid without load completing.
+                    if (port.mshrPhase[m] != MSHR_PHASE_MISS_HANDLING_COMPLETE) begin
+                        mshrConflict[p] = TRUE;
+                    end
 
                     // When request addr hits mshr,
                     // 1. the mshr allocator load must bypass data from MSHR,
@@ -754,25 +1122,56 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
                     mshrReadData[p] = portMSHRData[m];
                 end
             end
+`ifdef RSD_FUNCTIONAL_SIMULATION
+            // Debug: show MSHR comparison for port 0 when there's an active request
+            if (p == 0 && portInRegGrantTagStg[p] && portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
+                $display("MSHR_CHECK[%0d]: reqTag=0x%h, mshrAddrHit=%b, mshrConflict=%b",
+                    p, reqFaTag[p], mshrAddrHit[p], mshrConflict[p]);
+                for (int m = 0; m < MSHR_NUM; m++) begin
+                    $display("  MSHR[%0d]: valid=%b, phase=%0d, tag=0x%h, match=%b",
+                        m, port.mshrValid[m], port.mshrPhase[m], mshrFaTag[m],
+                        (port.mshrValid[m] && reqFaTag[p] == mshrFaTag[m]));
+                end
+            end
+`endif
 
             repHitWay[p] = '0;
             repIsHit[p] = FALSE;
 
-            // Hit detection differs for LSU ports (FA search) vs MSHR ports (direct index)
-            if (p < DCACHE_LSU_PORT_NUM) begin
-                // LSU ports: Use FA search results
-                // FA search completes with searchComplete=TRUE, hit indicated by searchFoundHit
-                if (searchComplete[p] && searchFoundHit[p] && !mshrConflict[p]) begin
+            // Hit detection differs for LSU requests (FA search) vs MSHR requests (direct index)
+            // IMPORTANT: Check portInRegTagStg[p] (requester type), not p (physical port)!
+            // portInRegTagStg[p] tells which requester (0=load, 1=store, 2+=MSHR) is on this port
+            // For LSU requests: Compute FA hit (combinational from current CHECK_ROW + registered from earlier)
+            // faHit[p] is used for hit detection, faHitWay[p] for way selection
+            faHit[p] = rowHasHit[p] || searchFoundHit[p];
+            faHitWay[p] = rowHasHit[p] ? rowHitWay[p] : searchHitWay[p];
+
+            if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
+                // LSU requests: Use FA search results
+                // Hit detection: TRUE when hit found AND there's an active load request
+                // IMPORTANT: Only report hit when searchComplete is TRUE (fresh search complete
+                // or cached hit detected this cycle), NOT just because searchFoundHit is registered.
+                // searchComplete is combinational and only TRUE during the cycle when we're
+                // actually delivering a hit result.
+                if (searchComplete[p] && faHit[p] && !mshrConflict[p]) begin
                     repIsHit[p] = TRUE;
-                    repHitWay[p] = searchHitWay[p];
+                    repHitWay[p] = faHitWay[p];
                 end
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                // Debug: trace hit detection logic
+                if (searchComplete[p] || searchFoundHit[p]) begin
+                    $display("HIT_LOGIC[%0d]: searchComplete=%b, searchFoundHit=%b, faHit=%b, mshrConflict=%b, repIsHit=%b, state=%0d",
+                        p, searchComplete[p], searchFoundHit[p], faHit[p], mshrConflict[p], repIsHit[p], searchState[p]);
+                end
+`endif
                 // Set tagHit for output (used by downstream logic)
+                // Only signal hit when searchComplete is TRUE
                 for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
-                    tagHit[way][p] = (way == searchHitWay[p]) && searchComplete[p] && searchFoundHit[p] && !mshrConflict[p];
+                    tagHit[way][p] = (way == faHitWay[p]) && searchComplete[p] && faHit[p] && !mshrConflict[p];
                 end
             end
             else begin
-                // MSHR ports: Use single-cycle tag comparison (direct index access)
+                // MSHR requests: Use single-cycle tag comparison (direct index access)
                 for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
                     tagHit[way][p] =
                         (tagArrayDataOutTmp[way][p] == muxInReg[p].tagDataIn) &&
@@ -810,21 +1209,72 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
 
             // If dataArrayDoesReadEvictedWay is valid, instead of a way of dataArrayReadWay,
             // a way specified by a replacement algorithm is read for eviction.
-            port.dataArrayDoesReadEvictedWay[p] = muxInReg[p].isVictimEviction;
-            port.dataArrayReadWay[p] = repHitWay[p];
+            // For FA search hits, NEVER use evicted way - always use the hit way
+            if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM && searchFoundHit[p]) begin
+                port.dataArrayDoesReadEvictedWay[p] = FALSE;  // Use hit way, not evicted way
+            end
+            else begin
+                port.dataArrayDoesReadEvictedWay[p] = muxInReg[p].isVictimEviction;
+            end
+
+            // For FA search: Set data array read way when hit is found
+            // CRITICAL: When searchFoundHit is TRUE, use the cached hit way!
+            // This handles hits found in previous rows (e.g., hit in row 0 during READ_ROW,
+            // now in CHECK_ROW reading row 1 but need data from row 0)
+            if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM && searchFoundHit[p]) begin
+                // Hit was found in a previous cycle - use cached hit way
+                port.dataArrayReadWay[p] = searchHitWay[p];
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                $display("DATA_ARRAY_WAY[%0d]: searchFoundHit branch, readWay=%0d, state=%0d",
+                    p, searchHitWay[p], searchState[p]);
+`endif
+            end
+            else if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM &&
+                (searchState[p] == FA_SEARCH_READ_ROW || searchState[p] == FA_SEARCH_CHECK_ROW) && rowHasHit[p]) begin
+                // Hit found in CURRENT row - use current row's hit way
+                port.dataArrayReadWay[p] = rowHitWay[p];
+            end
+            else begin
+                port.dataArrayReadWay[p] = repHitWay[p];
+            end
 
             port.dataArrayByteWE_In[p] = muxInReg[p].dataByteWE;
             port.dataArrayWE[p] =
                 muxInReg[p].dataWE || (muxInReg[p].dataWE_OnTagHit && repIsHit[p]);
 
-            // FA Search: Use search hit row for data access
-            if (p < DCACHE_LSU_PORT_NUM && searchComplete[p] && searchFoundHit[p]) begin
-                // For FA hit, use the row where hit was found
+            // FA Search: Use search row for data array read during search (same as tag array)
+            // This ensures data is available when search completes
+            // Check requester type, not physical port number
+            // CRITICAL: When hit is found, immediately switch to reading hit row's data!
+            if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM && searchFoundHit[p]) begin
+                // Hit already found (either current cycle or previous cycle)
+                // Read data from the row where hit was found
                 port.dataArrayIndexIn[p] = searchHitRow[p];
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                $display("DATA_ARRAY_READ[%0d]: searchFoundHit branch, portInReg=%0d, hitRow=%0d, hitWay=%0d, state=%0d",
+                    p, portInRegTagStg[p], searchHitRow[p], searchHitWay[p], searchState[p]);
+`endif
+            end
+            else if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM &&
+                (searchState[p] == FA_SEARCH_READ_ROW || searchState[p] == FA_SEARCH_CHECK_ROW)) begin
+                // Still searching, no hit found yet - read data from current search row
+                port.dataArrayIndexIn[p] = searchRow[p];
+            end
+            else if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM &&
+                     searchState[p] == FA_SEARCH_COMPLETE) begin
+                // In COMPLETE state (should be a miss if we get here, since searchFoundHit handled above)
+                // Use muxInReg index for MSHR operations
+                port.dataArrayIndexIn[p] = muxInReg[p].indexIn;
             end
             else begin
                 // Normal operation (MSHR, or FA miss, or non-search)
                 port.dataArrayIndexIn[p] = muxInReg[p].indexIn;
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                if (p < DCACHE_LSU_PORT_NUM && searchFoundHit[p]) begin
+                    $display("DATA_ARRAY_READ[%0d]: ELSE branch despite searchFoundHit! portInReg=%0d, state=%0d",
+                        p, portInRegTagStg[p], searchState[p]);
+                end
+`endif
             end
         end
 
@@ -834,7 +1284,8 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             isReplSameIndex[p] = FALSE;
 
             // Determine the actual index being used for this port
-            if (p < DCACHE_LSU_PORT_NUM && searchComplete[p] && searchFoundHit[p]) begin
+            // Check requester type, not physical port number
+            if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM && searchComplete[p] && searchFoundHit[p]) begin
                 replActualIndex[p] = searchHitRow[p];
             end
             else begin
@@ -842,7 +1293,8 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             end
 
             for (int i = 0; i < p; i++) begin
-                if (i < DCACHE_LSU_PORT_NUM && searchComplete[i] && searchFoundHit[i]) begin
+                // Check requester type, not physical port number
+                if (portInRegTagStg[i] < DCACHE_LSU_PORT_NUM && searchComplete[i] && searchFoundHit[i]) begin
                     replOtherIndex[i] = searchHitRow[i];
                 end
                 else begin
@@ -886,6 +1338,15 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             muxDataOut[r].dataDataOut = dataArrayDataOutTmp[ portOutRegDataStg[r] ];
             muxDataOut[r].dataDirtyOut = dataArrayDirtyOutTmp[ portOutRegDataStg[r] ];
             muxDataOut[r].replDataOut = replArrayDataOutTmp[ portOutRegDataStg[r] ];
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+            // Debug: trace data routing when FA search complete for LSU ports
+            if (r < DCACHE_LSU_PORT_NUM && searchComplete[portOutRegTagStg[r]]) begin
+                $display("MUX_DATA[r=%0d]: portOutReg={tag=%0d,data=%0d}, searchState[%0d]=%0d, data=0x%08x",
+                    r, portOutRegTagStg[r], portOutRegDataStg[r],
+                    portOutRegTagStg[r], searchState[portOutRegTagStg[r]],
+                    dataArrayDataOutTmp[ portOutRegDataStg[r] ]);
+            end
+`endif
         end
     end
 
@@ -894,14 +1355,39 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
             port.lsuMuxTagOut[r] = muxTagOut[r];
             port.lsuMuxDataOut[r] = muxDataOut[r];
-            // FA Search busy signal (combinational) - for dcReadBusy, set immediately when search starts
-            port.faSearchBusy[r] = searchBusy[r];
+            // FA Search signals - route from the physical port assigned to this request
+            // portOutRegTagStg[r] tells which physical port was assigned to request r
+            // IMPORTANT: Use REGISTERED state to avoid combinational loop!
+            port.faSearchBusy[r] = (searchState[portOutRegTagStg[r]] != FA_SEARCH_IDLE);
+            port.faSearchComplete[r] = searchComplete[portOutRegTagStg[r]];
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+            // Debug: trace faSearchBusy assignment
+            if (r == 0 && (searchState[0] != FA_SEARCH_IDLE || searchState[1] != FA_SEARCH_IDLE)) begin
+                $display("MUX_BUSY[%0d]: portOutRegTagStg=%0d, searchState[0]=%0d, searchState[1]=%0d, faSearchBusy=%b",
+                    r, portOutRegTagStg[r], searchState[0], searchState[1], port.faSearchBusy[r]);
+            end
+`endif
+            // FA cache hit signals - route from the physical port assigned to this request
+            // portOutRegTagStg[r] tells which physical port was assigned to request r
+            port.faLsuHitDetected[r] = searchComplete[portOutRegTagStg[r]] && searchFoundHit[portOutRegTagStg[r]];
+            port.faLsuHitRow[r] = searchHitRow[portOutRegTagStg[r]];
+            port.faLsuHitWay[r] = searchHitWay[portOutRegTagStg[r]];
         end
         for (int r = 0; r < MSHR_NUM; r++) begin
             port.mshrCacheMuxTagOut[r] = muxTagOut[r + DCACHE_LSU_PORT_NUM];
             port.mshrCacheMuxDataOut[r] = muxDataOut[r + DCACHE_LSU_PORT_NUM];
         end
 
+        // Physical-port-indexed FA search busy (for arbiter)
+        // The arbiter iterates over physical ports, not logical ports
+        // IMPORTANT: Use REGISTERED state, not combinational searchBusy!
+        // Using combinational searchBusy causes a loop: set busy -> arbiter revokes grant ->
+        // FSM re-evaluates -> no grant -> don't transition -> busy back to 0
+        // Using registered state breaks the loop: state is stable, arbiter grants,
+        // FSM transitions, NEXT cycle state becomes busy.
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            port.faSearchBusyPhysical[p] = (searchState[p] != FA_SEARCH_IDLE);
+        end
     end
 
 endmodule : FaDCacheArrayPortMultiplexer
@@ -1201,7 +1687,10 @@ module FaDCache(
     PhyAddrPath dcReadAddrRegDataStg[DCACHE_LSU_READ_PORT_NUM];
     logic dcReadReqReg[DCACHE_LSU_READ_PORT_NUM];
     logic lsuCacheGrtReg[DCACHE_LSU_PORT_NUM];
-    logic faSearchAnyActive;  // TRUE when any port is doing FA search (used to serialize searches)
+    logic faSearchAnyActive;     // TRUE when any port is doing FA search (used to serialize searches)
+    logic faSearchAnyComplete;   // TRUE when any port's FA search just completed (result valid)
+    logic mshrNeedsCacheGrant;   // TRUE when any MSHR needs cache access (for stalling new FA searches)
+    logic anyMissDetectedThisCycle; // TRUE when FA search completed with miss (MSHR being allocated)
     logic dcReadUncachableReg[DCACHE_LSU_READ_PORT_NUM];
     ActiveListIndexPath dcReadActiveListPtrReg[DCACHE_LSU_READ_PORT_NUM];
 
@@ -1223,6 +1712,22 @@ module FaDCache(
 
     //
     logic lsuMakeMSHRCanBeInvalidDirect[MSHR_NUM];
+
+    // ============================================================
+    // Global Victim Selection State (Invalid-First + Random)
+    // ============================================================
+    // Shadow copies of valid bits - registers for immediate access
+    logic globalValidBits[DCACHE_INDEX_NUM][DCACHE_WAY_NUM];
+
+    // LFSR for random victim selection (16-bit maximal-length)
+    logic [15:0] lfsr;
+
+    // Combinational victim selection outputs
+    logic hasGlobalInvalid;
+    DCacheIndexPath firstInvalidRow;
+    DCacheWayPath firstInvalidWay;
+    DCacheIndexPath globalVictimRow;
+    DCacheWayPath globalVictimWay;
 
 `ifndef RSD_SYNTHESIS
     `ifndef RSD_VIVADO_SIMULATION
@@ -1249,51 +1754,260 @@ module FaDCache(
                 lsuCacheGrtReg[i] <= FALSE;
             end
             dcWriteReqReg <= '0;
+            // Reset global victim selection state
+            for (int row = 0; row < DCACHE_INDEX_NUM; row++) begin
+                for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                    globalValidBits[row][way] <= FALSE;
+                end
+            end
+            // Initialize LFSR with non-zero seed
+            lfsr <= 16'hACE1;
         end
         else begin
-            // For FA search: Hold lsuCacheGrtReg TRUE during search
-            // This ensures hit detection works when search completes
+            // For FA search: Hold ALL lsuCacheGrtReg during:
+            // 1. Active FA search (READ_ROW, CHECK_ROW) - faSearchAnyActive
+            // 2. Result delivery cycle (including cached hits) - faSearchAnyComplete
+            // 3. Grant already captured (waiting for FA search to start) - lsuCacheGrtReg[i]
+            //
+            // BUG FIX: Also hold when lsuCacheGrtReg is already set!
+            // The timing issue: grant is captured in cycle N, but FA search state
+            // doesn't transition until cycle N+1. Without holding, we'd clear the
+            // grant in cycle N+1 before FA search becomes visible via faSearchBusyPhysical.
+            logic localFaSearchAnyActive;
+            logic holdCond;
+            localFaSearchAnyActive = port.faSearchBusyPhysical[0] || port.faSearchBusyPhysical[1];
+            // Hold if: FA search active, OR FA search complete, OR grant already captured
+            holdCond = localFaSearchAnyActive || faSearchAnyComplete || lsuCacheGrtReg[0] || lsuCacheGrtReg[1];
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+            $display("GRT_CAPTURE t=%0t: faAct=%b, faComp=%b, holdCond=%b, grtReg[0]=%b->%b, grtReg[1]=%b->%b, portGrt0=%b, portGrt1=%b",
+                $time, localFaSearchAnyActive, faSearchAnyComplete, holdCond,
+                lsuCacheGrtReg[0], holdCond ? (port.lsuCacheGrt[0] ? 1'b1 : lsuCacheGrtReg[0]) : port.lsuCacheGrt[0],
+                lsuCacheGrtReg[1], holdCond ? (port.lsuCacheGrt[1] ? 1'b1 : lsuCacheGrtReg[1]) : port.lsuCacheGrt[1],
+                port.lsuCacheGrt[0], port.lsuCacheGrt[1]);
+`endif
+            // Grant register logic:
+            // 1. Clear grant when FA search completes for this port
+            // 2. During FA search: hold but allow capture of new grants
+            // 3. Otherwise: follow arbiter grant
+            // NOTE: We clear the grant during COMPLETE and DON'T capture new grants
+            // during COMPLETE. This is because miss detection still uses the old address.
+            // dcReadBusy is TRUE during COMPLETE so arbiter shouldn't give grants anyway.
             for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
-                if (port.faSearchBusy[i]) begin
-                    // Hold grant during FA search - don't update
-                    // lsuCacheGrtReg[i] stays at its current value
+                if (i < DCACHE_LSU_READ_PORT_NUM && port.faSearchComplete[i]) begin
+                    // FA search for this port just completed - CLEAR the grant
+                    // Don't capture new grant - miss detection uses old address
+                    lsuCacheGrtReg[i] <= FALSE;
+                end
+                else if (holdCond) begin
+                    // Hold during FA search, but CAPTURE any new grants that arrive
+                    if (port.lsuCacheGrt[i]) begin
+                        lsuCacheGrtReg[i] <= TRUE;  // Capture new grant
+                    end
+                    // else: hold current value (implicit)
                 end
                 else begin
                     lsuCacheGrtReg[i] <= port.lsuCacheGrt[i];
                 end
             end
-            // MSHR ports don't do FA search, update normally
-            for (int i = DCACHE_LSU_PORT_NUM; i < DCACHE_ARRAY_PORT_NUM; i++) begin
-                lsuCacheGrtReg[i] <= port.lsuCacheGrt[i];
-            end
 
+            // Hold read request registers during active FA search (READ_ROW, CHECK_ROW)
+            // During FA search, do NOT update address registers at all!
+            // New requests are stalled (dcReadBusy=TRUE), they'll retry later.
+            // BUG FIX: Previously, new requests would overwrite the address register
+            // while an FA search was in progress, causing MSHR to be allocated with
+            // wrong address (the new request's address instead of the searching load's).
+            // BUG FIX 2: Also hold when grant is captured (same as lsuCacheGrtReg)!
+            // Without this, dcReadReqReg is cleared before FA search starts, causing
+            // miss detection to fail (missReq requires dcReadReqReg=TRUE).
+            // NOTE: During faSearchAnyComplete, miss detection still uses the old
+            // address. Don't capture new address until AFTER COMPLETE cycle.
+            // BUG FIX 3: When a NEW grant arrives (port.lsuCacheGrt && !lsuCacheGrtReg),
+            // ALWAYS capture the request. This is needed because faSearchAnyActive may
+            // become TRUE in the same cycle (from always_comb), causing the hold to
+            // trigger before dcReadReqReg is captured. The new grant indicates the
+            // arbiter accepted the request, so we must capture it.
             for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
-                dcReadReqReg[i] <= lsu.dcReadReq[i];
-                dcReadAddrRegTagStg[i] <= lsu.dcReadAddr[i];
-                dcReadUncachableReg[i] <= lsu.dcReadUncachable[i];
-                dcReadActiveListPtrReg[i] <= lsu.dcReadActiveListPtr[i];
+                logic newGrantArrived;
+                newGrantArrived = port.lsuCacheGrt[i] && !lsuCacheGrtReg[i];
+
+                if (newGrantArrived) begin
+                    // NEW grant just arrived - ALWAYS capture the request
+                    dcReadReqReg[i] <= lsu.dcReadReq[i];
+                    dcReadAddrRegTagStg[i] <= lsu.dcReadAddr[i];
+                    dcReadUncachableReg[i] <= lsu.dcReadUncachable[i];
+                    dcReadActiveListPtrReg[i] <= lsu.dcReadActiveListPtr[i];
+                end
+                else if (faSearchAnyActive || faSearchAnyComplete ||
+                         lsuCacheGrtReg[0] || lsuCacheGrtReg[1]) begin
+                    // HOLD all registers - don't capture new requests during FA search
+                    // or when a grant is captured waiting for FA search to start.
+                    // The request being searched has its address in the register,
+                    // and miss detection needs that address for MSHR allocation.
+                    // New requests will retry when dcReadBusy becomes FALSE.
+                end
+                else begin
+                    dcReadReqReg[i] <= lsu.dcReadReq[i];
+                    dcReadAddrRegTagStg[i] <= lsu.dcReadAddr[i];
+                    dcReadUncachableReg[i] <= lsu.dcReadUncachable[i];
+                    dcReadActiveListPtrReg[i] <= lsu.dcReadActiveListPtr[i];
+                end
             end
 
             dcReadAddrRegDataStg <= dcReadAddrRegTagStg;
 
-            dcWriteReqReg <= lsu.dcWriteReq;
-            dcWriteAddrReg <= lsu.dcWriteAddr;
-            dcWriteUncachableReg <= lsu.dcWriteUncachable;
+            // Hold write request registers during active FA search
+            // Same fix as read path: don't update during FA search.
+            // Also hold when grant is captured.
+            if (faSearchAnyActive || faSearchAnyComplete ||
+                lsuCacheGrtReg[0] || lsuCacheGrtReg[1]) begin
+                // HOLD all registers - don't capture new requests during FA search
+            end
+            else begin
+                dcWriteReqReg <= lsu.dcWriteReq;
+                dcWriteAddrReg <= lsu.dcWriteAddr;
+                dcWriteUncachableReg <= lsu.dcWriteUncachable;
+            end
+
+            // ============================================================
+            // Global State Updates (moved from separate always_ff to fix multi-driver)
+            // Update globalValidBits and LFSR
+            // ============================================================
+            // Update globalValidBits when tag array is written
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (port.tagArrayWE[p]) begin
+                    globalValidBits[port.tagArrayIndexIn[p]][port.tagArrayWriteWay[p]]
+                        <= port.tagArrayValidIn[p];
+                end
+            end
+
+            // Update LFSR every cycle for random victim selection
+            // 16-bit LFSR with taps at bits 16, 14, 13, 11 (maximal length)
+            lfsr <= {lfsr[14:0], lfsr[15] ^ lfsr[13] ^ lfsr[12] ^ lfsr[10]};
         end
     end
 
     `RSD_STATIC_ASSERT(
-        $bits(LSQ_BlockDataPath) <= $bits(DCacheLinePath), 
+        $bits(LSQ_BlockDataPath) <= $bits(DCacheLinePath),
         "The width of a DCache line must be same or greater than that of an LSQ block."
     );
 
+    // ============================================================
+    // Global Victim Selection (Combinational)
+    // Priority: Invalid entries first (excluding MSHR-reserved), then Random
+    // ============================================================
+
+    // Helper: Check if entry (row, way) is reserved by any active MSHR
+    logic entryReservedByMSHR[DCACHE_INDEX_NUM][DCACHE_WAY_NUM];
+
     always_comb begin
+        // First, compute which entries are reserved by active MSHRs
+        for (int row = 0; row < DCACHE_INDEX_NUM; row++) begin
+            for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                entryReservedByMSHR[row][way] = FALSE;
+                for (int m = 0; m < MSHR_NUM; m++) begin
+                    // An entry is reserved if an MSHR is valid AND targets this entry
+                    // (mshrReservedRow/Way come from FaDCacheMissHandler via interface)
+                    if (port.mshrValid[m] &&
+                        port.mshrReservedRow[m] == row[DCACHE_INDEX_BIT_WIDTH-1:0] &&
+                        port.mshrReservedWay[m] == way[DCACHE_WAY_BIT_NUM-1:0]) begin
+                        entryReservedByMSHR[row][way] = TRUE;
+                    end
+                end
+            end
+        end
+
+        // Default: no invalid found
+        hasGlobalInvalid = FALSE;
+        firstInvalidRow = '0;
+        firstInvalidWay = '0;
+
+        // Scan for first invalid entry that is NOT reserved by MSHR
+        for (int row = 0; row < DCACHE_INDEX_NUM; row++) begin
+            for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                if (!globalValidBits[row][way] &&
+                    !entryReservedByMSHR[row][way] &&
+                    !hasGlobalInvalid) begin
+                    hasGlobalInvalid = TRUE;
+                    firstInvalidRow = row[DCACHE_INDEX_BIT_WIDTH-1:0];
+                    firstInvalidWay = way[DCACHE_WAY_BIT_NUM-1:0];
+                end
+            end
+        end
+
+        // Final victim selection: Invalid-first (unreserved), then Random
+        if (hasGlobalInvalid) begin
+            globalVictimRow = firstInvalidRow;
+            globalVictimWay = firstInvalidWay;
+        end
+        else begin
+            // Random selection using LFSR when all entries are valid
+            // lfsr[3] for row (1 bit), lfsr[2:0] for way (3 bits)
+            globalVictimRow = lfsr[3 +: DCACHE_INDEX_BIT_WIDTH];
+            globalVictimWay = lfsr[DCACHE_WAY_BIT_NUM-1:0];
+        end
+    end
+
+    always_comb begin
+        // Compute mshrNeedsCacheGrant FIRST, before it's used to gate lsuCacheReq.
+        // Check if any MSHR needs cache access (to give MSHR priority)
+        // MSHR needs cache access in VICTIM_REQUEST, MISS_WRITE_CACHE_REQUEST, FLUSH_VICTIM_REQEUST
+        mshrNeedsCacheGrant = FALSE;
+        for (int m = 0; m < MSHR_NUM; m++) begin
+            if (port.mshrValid[m] &&
+                (port.mshrPhase[m] == MSHR_PHASE_VICTIM_REQUEST ||
+                 port.mshrPhase[m] == MSHR_PHASE_MISS_WRITE_CACHE_REQUEST ||
+                 port.mshrPhase[m] == MSHR_PHASE_FLUSH_VICTIM_REQEUST)) begin
+                mshrNeedsCacheGrant = TRUE;
+            end
+        end
+
+        // Compute faSearchAnyComplete - TRUE when any FA search just completed.
+        faSearchAnyComplete = FALSE;
+        for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+            faSearchAnyComplete = faSearchAnyComplete || port.faSearchComplete[i];
+        end
+
+        // Detect if any FA search completed with a MISS this cycle.
+        // When TRUE, an MSHR will be allocated next cycle. We must block new load requests
+        // to prevent FA search from starting during the one-cycle MSHR allocation gap.
+        // Use port.lsuMuxTagOut[i].tagHit to determine hit/miss - it comes from the multiplexer.
+        anyMissDetectedThisCycle = FALSE;
+        for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+            if (port.faSearchComplete[i]) begin
+                $display("MISSDET_CHECK[%0d]: faComplete=%b, tagHit=%b, wouldBeMiss=%b",
+                    i, port.faSearchComplete[i], port.lsuMuxTagOut[i].tagHit,
+                    (port.faSearchComplete[i] && !port.lsuMuxTagOut[i].tagHit));
+            end
+`endif
+            if (port.faSearchComplete[i] && !port.lsuMuxTagOut[i].tagHit) begin
+                anyMissDetectedThisCycle = TRUE;
+            end
+        end
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+        // Post-loop debug: verify anyMissDetectedThisCycle is set correctly
+        if (anyMissDetectedThisCycle) begin
+            $display("MISSDET_RESULT: anyMissDetectedThisCycle=1 (miss detected this cycle)");
+        end
+`endif
 
         // --- In the address execution stage (MemoryExecutionStage)
         // Load request
+        // Gate with mshrNeedsCacheGrant to give MSHR priority for cache access.
+        // Also gate with anyMissDetectedThisCycle to prevent new requests during
+        // the cycle when miss is detected (before MSHR is registered).
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
-
-            port.lsuCacheReq[(i+DCACHE_LSU_READ_PORT_BEGIN)] = lsu.dcReadReq[i];
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+            if (lsu.dcReadReq[i]) begin
+                $display("LOAD_REQ[%0d]: addr=0x%h, mshrNeedsGrant=%b, anyMissDet=%b, faActive=%b, gated=%b, faComplete0=%b, faComplete1=%b",
+                    i, lsu.dcReadAddr[i], mshrNeedsCacheGrant, anyMissDetectedThisCycle, faSearchAnyActive,
+                    mshrNeedsCacheGrant || anyMissDetectedThisCycle,
+                    port.faSearchComplete[0], port.faSearchComplete[1]);
+            end
+`endif
+            port.lsuCacheReq[(i+DCACHE_LSU_READ_PORT_BEGIN)] = lsu.dcReadReq[i] && !mshrNeedsCacheGrant && !anyMissDetectedThisCycle;
+            // Raw (un-gated) request for cached hit detection in FA search
+            port.dcReadReqRaw[i] = lsu.dcReadReq[i];
             port.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagWE = FALSE;
             port.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].indexIn = FaToIndexPartFromFullAddr(lsu.dcReadAddr[i]);
             port.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagDataIn = FaToTagPartFromFullAddr(lsu.dcReadAddr[i]);
@@ -1310,11 +2024,23 @@ module FaDCache(
 
         // --- In the tag access stage (MemoryTagAccessStage)
         // Hit/miss detection
+        // For normal hits: need both tagHit AND lsuCacheGrtReg (grant validates the search)
+        // For cached hits: faSearchComplete signals instant completion, grtReg may be stale
+        // So hit = tagHit AND (grtReg OR faSearchComplete)
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
             hit[i] = FALSE;
-            if (port.lsuMuxTagOut[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagHit && lsuCacheGrtReg[(i+DCACHE_LSU_READ_PORT_BEGIN)]) begin
+            if (port.lsuMuxTagOut[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagHit &&
+                (lsuCacheGrtReg[(i+DCACHE_LSU_READ_PORT_BEGIN)] || port.faSearchComplete[(i+DCACHE_LSU_READ_PORT_BEGIN)])) begin
                 hit[i] = TRUE;
             end
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+            // Debug: trace hit detection when FA search completes
+            if (port.faSearchComplete[i]) begin
+                $display("HIT_DETECT[%0d]: faSearchComplete=1, tagHit=%b, grtReg=%b, hit=%b",
+                    i, port.lsuMuxTagOut[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagHit,
+                    lsuCacheGrtReg[(i+DCACHE_LSU_READ_PORT_BEGIN)], hit[i]);
+            end
+`endif
         end
 
         //
@@ -1325,6 +2051,15 @@ module FaDCache(
             // Read data address is aligned to word boundary in ReadDataFromLine.
             lsu.dcReadData[i] = port.lsuMuxDataOut[i].dataDataOut;
             lsu.dcReadHit[i] = hit[i];
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+            // Debug: trace data delivery when hit
+            if (hit[i]) begin
+                $display("DATA_OUT[%0d]: hit=1, data=0x%08x, faComplete=%b",
+                    i, port.lsuMuxDataOut[i].dataDataOut, port.faSearchComplete[i]);
+            end
+            // Always print lsu.dcReadHit for debugging signal path
+            $display("LSU_DCREADHIT[%0d]: hit=%b, dcReadHit=%b", i, hit[i], lsu.dcReadHit[i]);
+`endif
         end
 /*
         for (int i = DCACHE_LSU_READ_PORT_NUM; i < MEM_ISSUE_WIDTH; i++) begin
@@ -1346,7 +2081,8 @@ module FaDCache(
             storedLineData = lsu.dcWriteData;
             storedLineByteWE = lsu.dcWriteByteWE;
 
-            port.lsuCacheReq[(i+DCACHE_LSU_WRITE_PORT_BEGIN)] = lsu.dcWriteReq;
+            // Gate with mshrNeedsCacheGrant and anyMissDetectedThisCycle to give MSHR priority
+            port.lsuCacheReq[(i+DCACHE_LSU_WRITE_PORT_BEGIN)] = lsu.dcWriteReq && !mshrNeedsCacheGrant && !anyMissDetectedThisCycle;
             port.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagWE = FALSE;    // First, stores read tag.
             port.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].indexIn = FaToIndexPartFromFullAddr(lsu.dcWriteAddr);
             port.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagDataIn = FaToTagPartFromFullAddr(lsu.dcWriteAddr);
@@ -1393,11 +2129,26 @@ module FaDCache(
     always_comb begin
 
         // Read requests from a memory execution stage.
+        // For FA cache: Only generate miss request AFTER THIS port's FA search completes.
+        // IMPORTANT: Use port.faSearchComplete[i] (specific port) NOT faSearchAnyComplete!
+        // Using faSearchAnyComplete causes bugs when multiple loads overlap:
+        // Load A completes search, Load B arrives but sees faSearchAnyComplete=TRUE from A,
+        // and incorrectly evaluates miss before B's own search runs.
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
-            missReq[i] = 
-                !hit[i] && 
-                !port.lsuMuxTagOut[i].mshrConflict && 
-                dcReadReqReg[i] && 
+`ifdef RSD_FUNCTIONAL_SIMULATION
+            // Debug: trace miss detection conditions - print more cases
+            if (!hit[i] || dcReadReqReg[i] || port.faSearchComplete[i]) begin
+                $display("MISS_DET[%0d]: hit=%b, dcReqReg=%b, faCmpl=%b, grtReg=%b, mshConflict=%b, missReq=%b",
+                    i, hit[i], dcReadReqReg[i], port.faSearchComplete[i],
+                    lsuCacheGrtReg[i], port.lsuMuxTagOut[i].mshrConflict,
+                    (port.faSearchComplete[i] && !hit[i] && !port.lsuMuxTagOut[i].mshrConflict && dcReadReqReg[i] && lsuCacheGrtReg[i]));
+            end
+`endif
+            missReq[i] =
+                port.faSearchComplete[i] &&  // Wait for THIS port's FA search to complete
+                !hit[i] &&
+                !port.lsuMuxTagOut[i].mshrConflict &&
+                dcReadReqReg[i] &&
                 lsuCacheGrtReg[i];
             missAddr[i] = dcReadAddrRegTagStg[i];
             missIsUncachable[i] = dcReadUncachableReg[i];
@@ -1405,9 +2156,15 @@ module FaDCache(
         end
 
         // Write requests from a store queue committer.
+        // Same FA search gating as read requests - use port-specific completion signal.
         for (int i = DCACHE_LSU_WRITE_PORT_BEGIN; i < DCACHE_LSU_WRITE_PORT_NUM + DCACHE_LSU_READ_PORT_NUM; i++) begin
             assert(DCACHE_LSU_WRITE_PORT_NUM == 1);
-            missReq[i] = !hit[i] && !port.lsuMuxTagOut[i].mshrConflict && dcWriteReqReg && lsuCacheGrtReg[i];
+            missReq[i] =
+                port.faSearchComplete[i] &&  // Wait for THIS port's FA search to complete
+                !hit[i] &&
+                !port.lsuMuxTagOut[i].mshrConflict &&
+                dcWriteReqReg &&
+                lsuCacheGrtReg[i];
             missAddr[i] = dcWriteAddrReg;
             missIsUncachable[i] = dcWriteUncachableReg;
             missActiveListPtr[i] = '0;
@@ -1475,6 +2232,16 @@ module FaDCache(
         end
 
         for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+            if (missReq[i]) begin
+                $display("MSHR_ALLOC_CHECK[%0d]: missReq=%b, mshrConflict=%b, skip=%b",
+                    i, missReq[i], mshrConflict[i], (!missReq[i] || mshrConflict[i]));
+                for (int m = 0; m < MSHR_NUM; m++) begin
+                    $display("  MSHR[%0d]: valid=%b, portInit=%b, free=%b",
+                        m, port.mshrValid[m], portInitMSHR[m], (!port.mshrValid[m] && !portInitMSHR[m]));
+                end
+            end
+`endif
             if (!missReq[i] || mshrConflict[i]) begin
                 // This access hits the cache or is invalid.
                 // An access with the same index cannot enter to the MSHR.
@@ -1484,6 +2251,9 @@ module FaDCache(
             // Search free MSHR entry and allocate.
             for (int m = 0; m < MSHR_NUM; m++) begin
                 if (!port.mshrValid[m] && !portInitMSHR[m]) begin
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                    $display("MSHR_ALLOC[%0d]: Allocating MSHR[%0d] for addr=0x%h", i, m, missAddr[i]);
+`endif
                     portInitMSHR[m] = TRUE;
                     portInitMSHR_Addr[m] = missAddr[i];
                     portInitMSHR_ActiveListPtr[m] = missActiveListPtr[i]; 
@@ -1513,20 +2283,40 @@ module FaDCache(
         // DCache top -> DCache controller
         port.lsuCacheGrtReg = lsuCacheGrtReg;
 
+        // Global victim selection outputs (for FA cache)
+        port.globalVictimRow = globalVictimRow;
+        port.globalVictimWay = globalVictimWay;
+
         // Output control signals
         // For FA cache: Stall ALL loads when ANY FA search is in progress.
         // This serializes FA searches, ensuring at most one port is blocked at a time.
         // This keeps at least one port available for MSHR operations, preventing deadlock.
+        // BUG FIX: Use faSearchBusyPhysical (same as arbiter) instead of faSearchBusy.
+        // faSearchBusy is indexed via portOutRegTagStg which has a 1-cycle delay,
+        // causing a mismatch with the arbiter's view of when FA search is active.
         faSearchAnyActive = FALSE;
-        for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
-            faSearchAnyActive = faSearchAnyActive || port.faSearchBusy[i];
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            faSearchAnyActive = faSearchAnyActive || port.faSearchBusyPhysical[p];
         end
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+        // Debug: trace faSearchBusy to understand why faSearchAnyActive might be wrong
+        // Print unconditionally during FA search to see actual values
+        $display("FA_BUSY_DEBUG: faSearchBusy[0]=%b, faSearchBusy[1]=%b, faSearchAnyActive=%b, faSearchComplete[0]=%b",
+            port.faSearchBusy[0], port.faSearchBusy[1], faSearchAnyActive, port.faSearchComplete[0]);
+`endif
+        // Note: faSearchAnyComplete and mshrNeedsCacheGrant are computed earlier
+        // (in the always_comb block that sets lsuCacheReq)
 
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
-            lsu.dcReadBusy[i] = mshrConflict[i] || faSearchAnyActive;
+            // Also stall when MSHR needs cache access to prevent continuous FA searches
+            // Include anyMissDetectedThisCycle to stall during the one-cycle gap when
+            // miss is detected but MSHR isn't registered yet
+            // Include faSearchAnyComplete to stall during COMPLETE cycle - miss detection
+            // still uses the old address during COMPLETE, so don't accept new requests
+            lsu.dcReadBusy[i] = mshrConflict[i] || faSearchAnyActive || faSearchAnyComplete || mshrNeedsCacheGrant || anyMissDetectedThisCycle;
         end
-        // For writes, also stall during FA search
-        lsu.dcWriteBusy = mshrConflict[DCACHE_LSU_WRITE_PORT_BEGIN] || faSearchAnyActive;
+        // For writes, also stall during FA search or when MSHR needs cache
+        lsu.dcWriteBusy = mshrConflict[DCACHE_LSU_WRITE_PORT_BEGIN] || faSearchAnyActive || faSearchAnyComplete || mshrNeedsCacheGrant || anyMissDetectedThisCycle;
 
         // MSHR addr/data hit and data signals for MemoryAccessBackend
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
@@ -1634,6 +2424,14 @@ module FaDCacheMissHandler(
             end
         end
         else begin
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+            // Debug: trace MSHR phase transitions
+            for (int i = 0; i < MSHR_NUM; i++) begin
+                if (nextMSHR[i].phase != mshr[i].phase) begin
+                    $display("MSHR[%0d] phase: %0d -> %0d, addr=0x%h", i, mshr[i].phase, nextMSHR[i].phase, mshr[i].newAddr);
+                end
+            end
+`endif
             mshr <= nextMSHR;
         end
     end
@@ -1648,6 +2446,11 @@ module FaDCacheMissHandler(
 
             port.mshrValid[i] = mshr[i].valid;
             port.mshrAddr[i] = mshr[i].newAddr;
+
+            // Export reserved entry for FA cache victim selection
+            // (row is stored in flushIndex, way in evictWay)
+            port.mshrReservedRow[i] = mshr[i].flushIndex;
+            port.mshrReservedWay[i] = mshr[i].evictWay;
         end
 
         // Flush operation uses MSHR[0];
@@ -1707,10 +2510,10 @@ module FaDCacheMissHandler(
             end
 
 
-            // Both MSHR_PHASE_VICTIM_READ_FROM_CACHE & MSHR_PHASE_MISS_WRITE_CACHE_REQUEST phases
-            // use newAddr for a cache index.
-            // The other phases do not use an index.
-            port.mshrCacheMuxIn[i].indexIn = FaToIndexPartFromFullAddr(mshr[i].newAddr);
+            // For FA cache: Use the captured global victim row for cache index
+            // (flushIndex stores the evict row, captured at MSHR allocation)
+            // Both VICTIM_REQUEST and MISS_WRITE_CACHE_REQUEST use this row.
+            port.mshrCacheMuxIn[i].indexIn = mshr[i].flushIndex;
 
             // Only MSHR_PHASE_MISS_WRITE_CACHE_REQUEST uses tagDataIn, dataByteWE and dataDataIn.
             port.mshrCacheMuxIn[i].tagDataIn = FaToTagPartFromFullAddr(mshr[i].newAddr);
@@ -1765,10 +2568,11 @@ module FaDCacheMissHandler(
                         nextMSHR[i].isAllocatedByStore = portIsAllocatedByStore[i];
                         nextMSHR[i].isUncachable = port.isUncachable[i];
 
-                        nextMSHR[i].evictWay = '0;
-
-                        // Don't care
-                        nextMSHR[i].flushIndex = '0;
+                        // Row MUST match address's index bits for FA tag comparison to work
+                        // (18-bit stored tag + row reconstructs the 19-bit FA tag)
+                        // Way selection: use global victim way (random/invalid-first globally)
+                        nextMSHR[i].evictWay = port.globalVictimWay;
+                        nextMSHR[i].flushIndex = FaToIndexPartFromFullAddr(port.initMSHR_Addr[i]);
 
                         // Dont'care
                         //nextMSHR[i].line = '0;
@@ -1969,17 +2773,21 @@ module FaDCacheMissHandler(
 
 
                 MSHR_PHASE_VICTIM_RECEIVE_DATA: begin
-                    
-                    // 置き換え情報
-                    nextMSHR[i].evictWay = port.mshrCacheMuxDataOut[i].replDataOut;
-                    if (mshr[i].tagValidOut[nextMSHR[i].evictWay]) begin
-                        // 追い出し対象の読み出し済みタグと新しいアドレスの
-                        // インデックスからフルアドレスを作る
+
+                    // For FA cache: evictWay was captured at allocation time
+                    // (don't overwrite with per-row LRU - we use global selection)
+                    // nextMSHR[i].evictWay = port.mshrCacheMuxDataOut[i].replDataOut;  // DISABLED for FA
+
+                    // Use pre-captured evictWay from mshr[i].evictWay
+                    if (mshr[i].tagValidOut[mshr[i].evictWay]) begin
+                        // Build victim address from:
+                        // - Row: mshr[i].flushIndex (global victim row, captured at allocation)
+                        // - Tag: from the tag array read at evictWay
                         nextMSHR[i].victimAddr =
                             FaBuildFullAddr(
-                                FaToIndexPartFromFullAddr(mshr[i].newAddr),
+                                mshr[i].flushIndex,  // Use stored global victim row
                                 mshr[i].tagDataOut[
-                                    nextMSHR[i].evictWay
+                                    mshr[i].evictWay  // Use stored global victim way
                                 ]
                             );
                         nextMSHR[i].victimValid = TRUE;
@@ -2158,6 +2966,15 @@ module FaDCacheMissHandler(
                     // Use the saved evict way.
                     port.mshrCacheMuxIn[i].evictWay = mshr[i].evictWay;
 
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                    // Debug: trace cache fill
+                    if (port.mshrCacheGrt[i]) begin
+                        $display("MSHR[%0d] CACHE FILL: addr=0x%h, row=%0d, way=%0d, tag=0x%h",
+                            i, mshr[i].newAddr, mshr[i].flushIndex, mshr[i].evictWay,
+                            FaToTagPartFromFullAddr(mshr[i].newAddr));
+                    end
+`endif
+
                     if (port.mshrCacheGrt[i]) begin
                         // If my request is granted, miss handling finishes.
                         nextMSHR[i].phase = MSHR_PHASE_MISS_HANDLING_COMPLETE;
@@ -2187,7 +3004,7 @@ module FaDCacheMissHandler(
         end // for (int i = 0; i < MSHR_NUM; i++) begin
     end
 
-`ifdef RSD_FUNCTIONAL_SIMULATION
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
     localparam MSHR_DEADLOCK_DETECT_CYCLES = 500;
     integer cycles[MSHR_NUM];
     always_ff @(posedge port.clk) begin
@@ -2197,6 +3014,14 @@ module FaDCacheMissHandler(
             end
             else begin
                 cycles[i] <= cycles[i] + 1;
+                // Print debug info when MSHR has been valid for a while
+                if (cycles[i] == 100 || cycles[i] == 200 || cycles[i] == 300 || cycles[i] == 400 || cycles[i] == 500) begin
+                    $display("MSHR[%0d] stuck for %0d cycles, phase=%0d, addr=0x%h, cacheReq=%b, cacheGrt=%b, memReq=%b, memGrt=%b, canBeInv=%b, isStore=%b, canBeInvDirect=%b",
+                        i, cycles[i], mshr[i].phase, mshr[i].newAddr,
+                        port.mshrCacheReq[i], port.mshrCacheGrt[i],
+                        port.mshrMemReq[i], port.mshrMemGrt[i],
+                        mshr[i].canBeInvalid, mshr[i].isAllocatedByStore, port.mshrCanBeInvalidDirect[i]);
+                end
             end
         end
     end
