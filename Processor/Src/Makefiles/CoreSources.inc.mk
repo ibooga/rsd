@@ -148,10 +148,6 @@ CORE_MODULES = \
 	Scheduler/MemoryDependencyPredictor.sv \
 	Cache/CacheSystemIF.sv \
 	Cache/DCache.sv \
-	Cache/FaDCacheIF.sv \
-	Cache/FaDCacheSearchController.sv \
-	Cache/FaDCacheMissHandler.sv \
-	Cache/FaDCacheController.sv \
 	Cache/FaDCache.sv \
 	Cache/DCacheIF.sv \
 	Cache/ICache.sv \
