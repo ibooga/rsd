@@ -4,8 +4,9 @@ SHOW_SERIAL_OUT = 1
 ENABLE_PC_GOAL = 1
 #TEST_CODE = Verification/TestCode/Asm/FP
 #TEST_CODE = Verification/TestCode/C/FP
-#TEST_CODE = Verification/TestCode/C/HelloWorld
-TEST_CODE = Verification/TestCode/C/DCache
+TEST_CODE = Verification/TestCode/C/HelloWorld
+#TEST_CODE = Verification/TestCode/C/Fibonacci
+#TEST_CODE = Verification/TestCode/C/DCache
 
 ifndef RSD_VERILATOR_BIN
 VERILATOR_BIN = /home/cai/forest_cva6/cva6/tools/verilator/bin/verilator
@@ -45,6 +46,7 @@ VERILATOR_DISABLED_WARNING = \
      -Wno-WIDTH \
      -Wno-INITIALDLY \
      -Wno-UNOPTFLAT \
+     -Wno-LATCH \
 
 # RSD specific constants
 # RSD_SRC_CFG is defined in Makefiles/CoreSources.inc.mk

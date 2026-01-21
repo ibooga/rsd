@@ -111,7 +111,7 @@ localparam CONF_DCACHE_INDEX_BIT_WIDTH = 1;   // 2^1 = 2 sets
 localparam CONF_DCACHE_LINE_BYTE_NUM = 8;     
 
 // The number of MSHR entries.
-localparam CONF_DCACHE_MSHR_NUM = 2;   
+localparam CONF_DCACHE_MSHR_NUM = 2;
 
 
 // --- I-cache

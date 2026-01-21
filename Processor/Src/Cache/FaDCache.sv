@@ -742,6 +742,10 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             // Variables for cached hit detection from current LSU request
             logic [FA_DCACHE_TAG_BIT_WIDTH-1:0] currentReqTag;
             logic hasPendingLsuReq;
+            // Variables for inline MSHR conflict check in FA_SEARCH_COMPLETE state
+            logic pendingMshrConflict_complete;
+            FaDCacheTagPath inlineReqFaTag;
+            FaDCacheTagPath inlineMshrFaTag;
 
             newFaTag = ToFaTag({muxInReg[p].tagDataIn, muxInReg[p].indexIn, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}});
 
@@ -990,14 +994,46 @@ module FaDCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
 
                 FA_SEARCH_COMPLETE: begin
                     searchBusy[p] = TRUE;  // Keep busy to maintain hold on lsuCacheGrtReg
-                    // Signal complete ONLY when:
-                    // 1. It's a miss (!searchFoundHit) - need to signal for MSHR allocation
-                    // 2. It's a cached hit shortcut (cachedHitPending) - data now ready
-                    // For normal hits (via READ_ROW/CHECK_ROW), don't signal again
-                    if (!searchFoundHit[p] || cachedHitPending[p]) begin
-                        searchComplete[p] = TRUE;
+
+                    // Compute MSHR conflict inline (since mshrConflict is computed later in always_comb)
+                    // This uses the same logic as the main mshrConflict computation at line ~1103
+                    inlineReqFaTag = ToFaTag({muxInReg[p].tagDataIn, muxInReg[p].indexIn, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}});
+                    pendingMshrConflict_complete = FALSE;
+                    for (int m = 0; m < MSHR_NUM; m++) begin
+                        inlineMshrFaTag = ToFaTag(port.mshrAddr[m]);
+                        if (port.mshrValid[m] &&
+                            inlineReqFaTag == inlineMshrFaTag &&
+                            port.mshrPhase[m] != MSHR_PHASE_MISS_HANDLING_COMPLETE) begin
+                            pendingMshrConflict_complete = TRUE;
+                        end
                     end
-                    nextSearchState[p] = FA_SEARCH_IDLE;
+
+                    // Stay in COMPLETE state while there's a hit and MSHR conflict is active.
+                    // This keeps muxInReg held so we can retry when conflict clears.
+                    if (searchFoundHit[p] && pendingMshrConflict_complete) begin
+                        // Hit but MSHR conflict still active - stay in COMPLETE state
+                        // Do NOT transition to IDLE, do NOT signal complete
+                        // nextSearchState[p] stays as searchState[p] (default set earlier)
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                        $display("FA_COMPLETE[%0d]: WAITING for mshrConflict to clear, searchFoundHit=%b", p, searchFoundHit[p]);
+`endif
+                    end
+                    else if (searchFoundHit[p] && !pendingMshrConflict_complete) begin
+                        // Hit and MSHR conflict cleared - NOW signal completion
+                        searchComplete[p] = TRUE;
+                        nextSearchState[p] = FA_SEARCH_IDLE;
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                        $display("FA_COMPLETE[%0d]: mshrConflict CLEARED, signaling hit complete", p);
+`endif
+                    end
+                    else begin
+                        // Miss (!searchFoundHit) or cached hit shortcut (cachedHitPending)
+                        // Signal complete for MSHR allocation or cached data delivery
+                        if (!searchFoundHit[p] || cachedHitPending[p]) begin
+                            searchComplete[p] = TRUE;
+                        end
+                        nextSearchState[p] = FA_SEARCH_IDLE;
+                    end
                 end
 
                 default: begin
@@ -1704,11 +1740,22 @@ module FaDCache(
     logic lsuStoreHasAllocatedMSHR[DCACHE_LSU_WRITE_PORT_NUM];
     MSHR_IndexPath lsuStoreMSHRID[DCACHE_LSU_WRITE_PORT_NUM];
 
+    // Registered hit result for FA cache
+    // The combinational 'hit' is only valid during FA_SEARCH_COMPLETE cycle.
+    // This register holds the hit result until the pipeline consumes it.
+    logic hitReg[DCACHE_LSU_READ_PORT_NUM];
+    DCacheLinePath hitDataReg[DCACHE_LSU_READ_PORT_NUM];
+
     // MSHRからのLoad
     logic lsuMSHRAddrHit[DCACHE_LSU_READ_PORT_NUM];
     MSHR_IndexPath lsuMSHRAddrHitMSHRID[DCACHE_LSU_READ_PORT_NUM];
     logic lsuMSHRReadHit[DCACHE_LSU_READ_PORT_NUM];
     DCacheLinePath lsuMSHRReadData[DCACHE_LSU_READ_PORT_NUM];
+
+    // MSHR conflict check for miss detection (uses stored address, not muxInReg)
+    // This fixes the bug where muxInReg has a NEW request's address while miss
+    // detection uses the OLD (stored) address, causing incorrect conflict checks.
+    logic mshrConflictForMiss[DCACHE_LSU_PORT_NUM];
 
     //
     logic lsuMakeMSHRCanBeInvalidDirect[MSHR_NUM];
@@ -1749,6 +1796,8 @@ module FaDCache(
         if (port.rst) begin
             for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
                 dcReadReqReg[i] <= FALSE;
+                hitReg[i] <= FALSE;
+                hitDataReg[i] <= '0;
             end
             for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
                 lsuCacheGrtReg[i] <= FALSE;
@@ -1851,6 +1900,27 @@ module FaDCache(
                     dcReadUncachableReg[i] <= lsu.dcReadUncachable[i];
                     dcReadActiveListPtrReg[i] <= lsu.dcReadActiveListPtr[i];
                 end
+            end
+
+            // Capture and hold FA search hit result
+            // The combinational 'hit' is only valid during FA_SEARCH_COMPLETE cycle.
+            // We need to register it so the pipeline can read it on subsequent cycles.
+            // BUG FIX: Do NOT clear hitReg when a new grant arrives!
+            // The previous load might still be in the pipeline and needs hitReg.
+            // hitReg will be naturally overwritten when the new FA search completes.
+            for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+                if (port.faSearchComplete[i]) begin
+                    // FA search just completed - capture the hit result
+                    // This overwrites any previous result (which should be consumed by now)
+                    hitReg[i] <= hit[i];
+                    hitDataReg[i] <= port.lsuMuxDataOut[i].dataDataOut;
+`ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
+                    $display("HITREG_CAPTURE[%0d]: faSearchComplete=1, hit=%b, capturing to hitReg", i, hit[i]);
+`endif
+                end
+                // else: hold current value (implicit)
+                // NOTE: We no longer clear hitReg on new grant - the old load
+                // might still need it in its pipeline stage.
             end
 
             dcReadAddrRegDataStg <= dcReadAddrRegTagStg;
@@ -2047,18 +2117,36 @@ module FaDCache(
         // --- In the data array access stage.
         // Load data from a cache line.
         //
+        // For FA cache: Use registered hit result (hitReg) to ensure stable output.
+        // The combinational 'hit' is only valid during FA_SEARCH_COMPLETE cycle.
+        // hitReg holds the result until a new request clears it.
+        // Output hit if EITHER:
+        //   1. Combinational hit is TRUE (FA search completing this cycle) - use fresh data
+        //   2. Registered hitReg is TRUE (FA search completed earlier) - use registered data
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
             // Read data address is aligned to word boundary in ReadDataFromLine.
-            lsu.dcReadData[i] = port.lsuMuxDataOut[i].dataDataOut;
-            lsu.dcReadHit[i] = hit[i];
+            if (hit[i]) begin
+                // Fresh hit this cycle - use combinational data
+                lsu.dcReadData[i] = port.lsuMuxDataOut[i].dataDataOut;
+                lsu.dcReadHit[i] = TRUE;
+            end
+            else if (hitReg[i]) begin
+                // Hit was captured earlier - use registered data
+                lsu.dcReadData[i] = hitDataReg[i];
+                lsu.dcReadHit[i] = TRUE;
+            end
+            else begin
+                lsu.dcReadData[i] = port.lsuMuxDataOut[i].dataDataOut;
+                lsu.dcReadHit[i] = FALSE;
+            end
 `ifdef RSD_FUNCTIONAL_SIMULATION_VERILATOR
             // Debug: trace data delivery when hit
-            if (hit[i]) begin
-                $display("DATA_OUT[%0d]: hit=1, data=0x%08x, faComplete=%b",
-                    i, port.lsuMuxDataOut[i].dataDataOut, port.faSearchComplete[i]);
+            if (hit[i] || hitReg[i]) begin
+                $display("DATA_OUT[%0d]: hit=%b, hitReg=%b, data=0x%08x, faComplete=%b",
+                    i, hit[i], hitReg[i], lsu.dcReadData[i], port.faSearchComplete[i]);
             end
             // Always print lsu.dcReadHit for debugging signal path
-            $display("LSU_DCREADHIT[%0d]: hit=%b, dcReadHit=%b", i, hit[i], lsu.dcReadHit[i]);
+            $display("LSU_DCREADHIT[%0d]: hit=%b, hitReg=%b, dcReadHit=%b", i, hit[i], hitReg[i], lsu.dcReadHit[i]);
 `endif
         end
 /*
@@ -2128,6 +2216,35 @@ module FaDCache(
     //
     always_comb begin
 
+        // Compute MSHR conflict using STORED address (not muxInReg)
+        // This fixes bug where muxInReg has a NEW request's address while miss
+        // detection uses the stored address (dcReadAddrRegTagStg/dcWriteAddrReg).
+        // The original mshrConflict signal uses muxInReg which can be stale or different.
+        for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+            mshrConflictForMiss[i] = FALSE;
+            // Use the stored address for this port
+            if (i < DCACHE_LSU_READ_PORT_NUM) begin
+                // Read port: use stored read address
+                for (int m = 0; m < MSHR_NUM; m++) begin
+                    if (port.mshrValid[m] &&
+                        ToFaTag(dcReadAddrRegTagStg[i]) == ToFaTag(port.mshrAddr[m]) &&
+                        port.mshrPhase[m] != MSHR_PHASE_MISS_HANDLING_COMPLETE) begin
+                        mshrConflictForMiss[i] = TRUE;
+                    end
+                end
+            end
+            else begin
+                // Write port: use stored write address
+                for (int m = 0; m < MSHR_NUM; m++) begin
+                    if (port.mshrValid[m] &&
+                        ToFaTag(dcWriteAddrReg) == ToFaTag(port.mshrAddr[m]) &&
+                        port.mshrPhase[m] != MSHR_PHASE_MISS_HANDLING_COMPLETE) begin
+                        mshrConflictForMiss[i] = TRUE;
+                    end
+                end
+            end
+        end
+
         // Read requests from a memory execution stage.
         // For FA cache: Only generate miss request AFTER THIS port's FA search completes.
         // IMPORTANT: Use port.faSearchComplete[i] (specific port) NOT faSearchAnyComplete!
@@ -2140,14 +2257,14 @@ module FaDCache(
             if (!hit[i] || dcReadReqReg[i] || port.faSearchComplete[i]) begin
                 $display("MISS_DET[%0d]: hit=%b, dcReqReg=%b, faCmpl=%b, grtReg=%b, mshConflict=%b, missReq=%b",
                     i, hit[i], dcReadReqReg[i], port.faSearchComplete[i],
-                    lsuCacheGrtReg[i], port.lsuMuxTagOut[i].mshrConflict,
-                    (port.faSearchComplete[i] && !hit[i] && !port.lsuMuxTagOut[i].mshrConflict && dcReadReqReg[i] && lsuCacheGrtReg[i]));
+                    lsuCacheGrtReg[i], mshrConflictForMiss[i],
+                    (port.faSearchComplete[i] && !hit[i] && !mshrConflictForMiss[i] && dcReadReqReg[i] && lsuCacheGrtReg[i]));
             end
 `endif
             missReq[i] =
                 port.faSearchComplete[i] &&  // Wait for THIS port's FA search to complete
                 !hit[i] &&
-                !port.lsuMuxTagOut[i].mshrConflict &&
+                !mshrConflictForMiss[i] &&  // Use stored-address conflict check
                 dcReadReqReg[i] &&
                 lsuCacheGrtReg[i];
             missAddr[i] = dcReadAddrRegTagStg[i];
@@ -2162,7 +2279,7 @@ module FaDCache(
             missReq[i] =
                 port.faSearchComplete[i] &&  // Wait for THIS port's FA search to complete
                 !hit[i] &&
-                !port.lsuMuxTagOut[i].mshrConflict &&
+                !mshrConflictForMiss[i] &&  // Use stored-address conflict check
                 dcWriteReqReg &&
                 lsuCacheGrtReg[i];
             missAddr[i] = dcWriteAddrReg;
