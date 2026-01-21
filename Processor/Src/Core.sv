@@ -10,9 +10,6 @@
 
 import BasicTypes::*;
 import CacheSystemTypes::*;
-`ifdef RSD_USE_FA_DCACHE
-import FaCacheTypes::*;
-`endif
 import MemoryTypes::*;
 import MemoryMapTypes::*;
 import IO_UnitTypes::*;

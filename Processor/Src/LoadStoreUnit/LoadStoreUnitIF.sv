@@ -98,7 +98,6 @@ interface LoadStoreUnitIF( input logic clk, rst, rstStart );
 
     // MSHRをAllocateした命令かどうか
     logic loadHasAllocatedMSHR[DCACHE_LSU_READ_PORT_NUM];
-    logic loadIsNewMSHRAlloc[DCACHE_LSU_READ_PORT_NUM];  // Same as loadHasAllocatedMSHR for standard cache
     MSHR_IndexPath loadMSHRID[DCACHE_LSU_READ_PORT_NUM];
     logic storeHasAllocatedMSHR[DCACHE_LSU_WRITE_PORT_NUM];
     MSHR_IndexPath storeMSHRID[DCACHE_LSU_WRITE_PORT_NUM];
@@ -160,7 +159,6 @@ interface LoadStoreUnitIF( input logic clk, rst, rstStart );
         mshrValid,
         mshrPhase,
         loadHasAllocatedMSHR,
-        loadIsNewMSHRAlloc,
         loadMSHRID,
         storeHasAllocatedMSHR,
         storeMSHRID
@@ -314,7 +312,6 @@ interface LoadStoreUnitIF( input logic clk, rst, rstStart );
         mshrAddrHitMSHRID,
         mshrReadHit,
         loadHasAllocatedMSHR,
-        loadIsNewMSHRAlloc,
         loadMSHRID,
     output
         executeLoad,

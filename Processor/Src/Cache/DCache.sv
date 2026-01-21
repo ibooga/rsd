@@ -620,8 +620,6 @@ module DCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
             port.lsuMuxTagOut[r] = muxTagOut[r];
             port.lsuMuxDataOut[r] = muxDataOut[r];
-            // Set-associative cache doesn't do FA search, always report not busy
-            port.faSearchBusy[r] = FALSE;
         end
         for (int r = 0; r < MSHR_NUM; r++) begin
             port.mshrCacheMuxTagOut[r] = muxTagOut[r + DCACHE_LSU_PORT_NUM];
@@ -1240,8 +1238,6 @@ module DCache(
         // MSHR allocation signals for ReplayQueue
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
             lsu.loadHasAllocatedMSHR[i] = lsuLoadHasAllocatedMSHR[i];
-            // For DCache, loadIsNewMSHRAlloc is the same as loadHasAllocatedMSHR
-            lsu.loadIsNewMSHRAlloc[i] = lsuLoadHasAllocatedMSHR[i];
             lsu.loadMSHRID[i] = lsuLoadMSHRID[i];
         end
 

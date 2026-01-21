@@ -1,236 +1,322 @@
 // Copyright 2019- RSD contributors.
 // Licensed under the Apache License, Version 2.0, see LICENSE for details.
 
+
 //
-// Internal Interface for Fully Associative Data Cache submodules
-//
-// This interface defines the signals between FaDCache submodules:
-// - FaDCacheSearchController: Sequential row search FSM
-// - FaDCacheMissHandler: Single MSHR lifecycle management
-// - FaDCacheController: Flush phase management
-// - FaDCacheArray: Tag/Data/Dirty storage
+// Fully Associative Data Cache Interface
+// (Isolated clone of DCacheIF.sv)
 //
 
 import BasicTypes::*;
+import OpFormatTypes::*;
 import CacheSystemTypes::*;
-import FaCacheTypes::*;
+import OpFormatTypes::*;
 import MemoryMapTypes::*;
 import ActiveListIndexTypes::*;
 
 interface FaDCacheIF(
-    input logic clk,
-    input logic rst,
-    input logic rstStart
+input
+    logic clk,
+    logic rst,
+    logic rstStart
 );
+    // Tag array
+    logic           tagArrayWE[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath   tagArrayWriteWay[DCACHE_ARRAY_PORT_NUM];
+    DCacheIndexPath tagArrayIndexIn[DCACHE_ARRAY_PORT_NUM];
+    DCacheTagPath   tagArrayDataIn [DCACHE_ARRAY_PORT_NUM];
+    logic           tagArrayValidIn[DCACHE_ARRAY_PORT_NUM];
+    DCacheTagPath   tagArrayDataOut[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+    logic           tagArrayValidOut[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
 
-    // ═══════════════════════════════════════════════════════════════════════
-    // CONSTANTS
-    // ═══════════════════════════════════════════════════════════════════════
-    // Total cache lines for global eviction pointer
-    localparam TOTAL_LINES = DCACHE_INDEX_NUM * DCACHE_WAY_NUM;
-    localparam TOTAL_LINES_BITS = (TOTAL_LINES > 1) ? $clog2(TOTAL_LINES) : 1;
+    // Data array
+    logic           dataArrayWE[DCACHE_ARRAY_PORT_NUM];
+    DCacheIndexPath dataArrayIndexIn[DCACHE_ARRAY_PORT_NUM];
+    DCacheLinePath  dataArrayDataIn[DCACHE_ARRAY_PORT_NUM];
+    DCacheLinePath  dataArrayDataOut[DCACHE_ARRAY_PORT_NUM];
+    DCacheByteEnablePath dataArrayByteWE_In[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath   dataArrayWriteWay[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath   dataArrayReadWay[DCACHE_ARRAY_PORT_NUM];
+    logic  dataArrayDoesReadEvictedWay[DCACHE_ARRAY_PORT_NUM];
+    logic  dataArrayDirtyIn[DCACHE_ARRAY_PORT_NUM];
+    logic  dataArrayDirtyOut[DCACHE_ARRAY_PORT_NUM];
 
-    // ═══════════════════════════════════════════════════════════════════════
-    // ARRAY CONTROL SIGNALS
-    // ═══════════════════════════════════════════════════════════════════════
-    // Array addressing - muxed between SearchController, MissHandler, and Flush
-    FaDCacheRowPath arrayIndex;
+    // Replacement
+    logic           replArrayWE[DCACHE_ARRAY_PORT_NUM];
+    DCacheIndexPath replArrayIndexIn[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath  replArrayDataIn[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath  replArrayDataOut[DCACHE_ARRAY_PORT_NUM];
 
-    // Array write controls (active only from MissHandler or Flush)
-    logic arrayWE [DCACHE_WAY_NUM];
-    FaDCacheTagValidPath arrayTagIn [DCACHE_WAY_NUM];
-    DCacheLinePath arrayDataIn [DCACHE_WAY_NUM];
-    logic [DCACHE_LINE_BYTE_NUM-1:0] arrayByteWE [DCACHE_WAY_NUM];
-    logic arrayDirtyIn [DCACHE_WAY_NUM];
+    // Port arbiter input/output
+    logic           lsuCacheReq[DCACHE_LSU_PORT_NUM];
+    logic           lsuCacheGrt[DCACHE_LSU_PORT_NUM];
+    DCachePortMultiplexerIn lsuMuxIn[DCACHE_LSU_PORT_NUM];
+    DCachePortMultiplexerTagOut lsuMuxTagOut[DCACHE_LSU_PORT_NUM];
+    DCachePortMultiplexerDataOut lsuMuxDataOut[DCACHE_LSU_PORT_NUM];    // Data array outputs are pipelined.
 
-    // Array read outputs (from Array to SearchController/MissHandler)
-    FaDCacheTagValidPath arrayTagOut [DCACHE_WAY_NUM];
-    DCacheLinePath arrayDataOut [DCACHE_WAY_NUM];
-    logic arrayDirtyOut [DCACHE_WAY_NUM];
+    // MSHR<>Array
+    logic           mshrCacheReq[MSHR_NUM];
+    logic           mshrCacheGrt[MSHR_NUM];
+    DCachePortMultiplexerIn mshrCacheMuxIn[MSHR_NUM];
+    DCachePortMultiplexerTagOut mshrCacheMuxTagOut[MSHR_NUM];
+    DCachePortMultiplexerDataOut mshrCacheMuxDataOut[MSHR_NUM];    // Data array outputs are pipelined.
 
-    // ═══════════════════════════════════════════════════════════════════════
-    // SEARCH CONTROLLER SIGNALS
-    // ═══════════════════════════════════════════════════════════════════════
-    // Commands from Top module
-    logic searchStart;                          // Trigger a new search
-    PhyAddrPath searchAddr;                     // Address to search for
-    logic searchIsStore;                        // TRUE if search is for a store
+    // Multiplexer
+    //
+    // 以下2カ所から来る合計 R 個のアクセス要求に対して，最大 DCache のポート分だけ grant を返す
+    //   load unit/store unit: port.lsuCacheReq
+    //   mshr の全エントリ:     mshrCacheReq
+    //
+    //   cacheArrayInGrant[p]=TRUE or FALSE
+    //     割り当ての結果，キャッシュの p 番目のポートに要求が来たかどうか
+    //   cacheArrayInSel[P] = r:
+    //     上記の R 個 リクエストのうち，r 番目 が
+    //     キャッシュの p 番目のポートに割り当てられた
+    //   cacheArrayOutSel[r] = p:
+    //     上記の R 個 リクエストのうち，r 番目 が
+    //     キャッシュの p 番目のポートに割り当てられた
+    logic                   cacheArrayInGrant[DCACHE_ARRAY_PORT_NUM];
+    DCacheMuxPortIndexPath  cacheArrayInSel[DCACHE_ARRAY_PORT_NUM];
+    DCacheArrayPortIndex    cacheArrayOutSel[DCACHE_MUX_PORT_NUM];
 
-    // Results from SearchController
-    logic searchComplete;                       // Search finished (hit or miss)
-    logic searchHit;                            // TRUE if tag matched
-    FaDCacheRowPath searchHitRow;               // Row where hit was found
-    DCacheWayPath searchHitWay;                 // Way where hit was found
-    logic searchFoundInvalid;                   // TRUE if an invalid slot was found
-    FaDCacheRowPath searchFirstInvalidRow;      // Row of first invalid slot
-    DCacheWayPath searchFirstInvalidWay;        // Way of first invalid slot
-    logic searchBusy;                           // TRUE while search in progress
+    // MSHR<>Memory
+    logic mshrMemReq[MSHR_NUM];
+    logic mshrMemGrt[MSHR_NUM];
+    MemoryPortMultiplexerIn mshrMemMuxIn[MSHR_NUM];
+    MemoryPortMultiplexerOut mshrMemMuxOut[MSHR_NUM];
+    MSHR_IndexPath memInSel;
 
-    // SearchController's array index request
-    FaDCacheRowPath searchArrayIndex;           // Row that SearchController wants to read
+    // Memory
+    PhyAddrPath memAddr;
+    DCacheLinePath memData;
+    logic memValid;
+    logic memWE;
+    logic memReqAck;           // Request is accpeted or not.
+    MemAccessSerial memSerial; // Read request serial
+    MemAccessResult memAccessResult;
+    MemWriteSerial memWSerial; // Write request serial
+    MemAccessResponse memAccessResponse;
 
-    // ═══════════════════════════════════════════════════════════════════════
-    // MISS HANDLER SIGNALS
-    // ═══════════════════════════════════════════════════════════════════════
-    // MSHR allocation commands from Top module
-    logic mshrAllocate;                         // Trigger MSHR allocation
-    PhyAddrPath mshrAllocAddr;                  // Address for the miss/hit
-    logic mshrAllocIsStore;                     // TRUE if allocating for store
-    logic mshrAllocIsUncachable;                // TRUE if uncachable access
-    ActiveListIndexPath mshrAllocActiveListPtr; // For flush detection
-    logic mshrAllocIsHit;                       // TRUE if cache hit (skip miss handling)
-    DCacheLinePath mshrAllocHitData;            // Data for cache hit (valid if mshrAllocIsHit)
+    // Miss handler
+    logic initMSHR[MSHR_NUM];
+    PhyAddrPath initMSHR_Addr[MSHR_NUM];
+    ActiveListIndexPath initMSHR_ActiveListPtr[MSHR_NUM];
 
-    // MSHR status outputs
-    logic mshrValid;                            // MSHR is allocated
-    MSHR_Phase mshrPhase;                       // Current MSHR phase
-    PhyAddrPath mshrAddr;                       // Address in MSHR
-    DCacheLinePath mshrLine;                    // Data line in MSHR
-    logic mshrIsStore;                          // TRUE if MSHR allocated by store
-    logic mshrCanBeInvalid;                     // TRUE when MSHR can be deallocated
-    ActiveListIndexPath mshrActiveListPtr;      // ActiveList ptr for flush detection
+    logic mshrValid[MSHR_NUM];
+    PhyAddrPath mshrAddr[MSHR_NUM];
 
-    // MSHR cleanup signal from LSU
-    logic mshrMakeCanBeInvalid;                 // Signal from load completion
+    MSHR_Phase mshrPhase[MSHR_NUM]; // MSHR phase.
+    DCacheLinePath mshrData[MSHR_NUM]; // Data in MSHR.
 
-    // Eviction information
-    FaDCacheRowPath victimRow;                  // Row selected for eviction
-    DCacheWayPath victimWay;                    // Way selected for eviction
+    logic mshrCanBeInvalidDirect[MSHR_NUM];
+    logic isAllocatedByStore[MSHR_NUM];
 
-    // Global eviction pointer (from Top module)
-    logic [TOTAL_LINES_BITS-1:0] globalEvictPtr;
+    logic isUncachable[MSHR_NUM];
 
-    // MissHandler's array access request
-    logic missHandlerArrayReq;                  // MissHandler wants array access
-    FaDCacheRowPath missHandlerArrayIndex;      // Row that MissHandler wants
-    logic missHandlerArrayWE [DCACHE_WAY_NUM];  // Write enables from MissHandler
-    FaDCacheTagValidPath missHandlerTagIn [DCACHE_WAY_NUM];
-    DCacheLinePath missHandlerDataIn [DCACHE_WAY_NUM];
-    logic [DCACHE_LINE_BYTE_NUM-1:0] missHandlerByteWE [DCACHE_WAY_NUM];
-    logic missHandlerDirtyIn [DCACHE_WAY_NUM];
+    VectorPath storedLineData;
+    logic [DCACHE_LINE_BYTE_NUM-1:0] storedLineByteWE;
 
-    // ═══════════════════════════════════════════════════════════════════════
-    // MEMORY INTERFACE SIGNALS (from MissHandler to CacheSystem)
-    // ═══════════════════════════════════════════════════════════════════════
-    logic memReqValid;                          // Memory request valid
-    logic memReqWE;                             // Memory request is write
-    PhyAddrPath memReqAddr;                     // Memory request address
-    DCacheLinePath memReqData;                  // Memory write data
+    // Controller
+    logic lsuCacheGrtReg[DCACHE_LSU_PORT_NUM];
+    logic dcFlushing;
+    logic dcFlushReqAck;
+    logic dcFlushComplete;
+    logic dcFlushReq;
+    logic flushComplete;
+    logic mshrFlushComplete;
 
-    // Memory response signals are passed through from CacheSystemIF
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // FLUSH CONTROL SIGNALS
-    // ═══════════════════════════════════════════════════════════════════════
-    logic dcFlushing;                           // Cache is in flush mode
-    logic flushComplete;                        // External flush complete signal
-    logic mshrFlushComplete;                    // MissHandler flush complete
-
-    // Flush scan state (for iterating through cache during flush)
-    logic flushArrayReq;                        // Flush logic wants array access
-    FaDCacheRowPath flushArrayIndex;            // Row for flush scan
-    logic flushArrayWE [DCACHE_WAY_NUM];        // Write enables during flush
-    FaDCacheTagValidPath flushTagIn [DCACHE_WAY_NUM];
-    logic flushDirtyIn [DCACHE_WAY_NUM];
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // HIT PROCESSING SIGNALS
-    // ═══════════════════════════════════════════════════════════════════════
-    // For store hits that need to update data in the cache
-    logic hitProcessingReq;                     // Hit processing needs array access
-    FaDCacheRowPath hitProcessingRow;           // Row for hit update
-    DCacheWayPath hitProcessingWay;             // Way for hit update
-    DCacheLinePath hitProcessingData;           // Data to write on hit
-    logic [DCACHE_LINE_BYTE_NUM-1:0] hitProcessingByteWE;  // Byte enables
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // MODPORTS
-    // ═══════════════════════════════════════════════════════════════════════
-
-    // SearchController modport - handles sequential row search
-    modport SearchController(
-        input  clk, rst,
-               searchStart, searchAddr, searchIsStore,
-               arrayTagOut,
-        output searchComplete, searchHit, searchHitRow, searchHitWay,
-               searchFoundInvalid, searchFirstInvalidRow, searchFirstInvalidWay,
-               searchBusy, searchArrayIndex
+    modport FaDCacheController(
+    input
+        clk,
+        rst,
+        dcFlushReq,
+        flushComplete,
+        mshrPhase,
+        lsuCacheGrt,
+        lsuCacheGrtReg,
+        mshrFlushComplete,
+    output
+        dcFlushReqAck,
+        dcFlushComplete,
+        dcFlushing
     );
 
-    // MissHandler modport - handles MSHR lifecycle and memory operations
-    modport MissHandler(
-        input  clk, rst,
-               mshrAllocate, mshrAllocAddr, mshrAllocIsStore,
-               mshrAllocIsUncachable, mshrAllocActiveListPtr,
-               mshrAllocIsHit, mshrAllocHitData,
-               mshrMakeCanBeInvalid,
-               searchComplete, searchHit, searchHitRow, searchHitWay,
-               searchFoundInvalid, searchFirstInvalidRow, searchFirstInvalidWay,
-               globalEvictPtr,
-               arrayTagOut, arrayDataOut, arrayDirtyOut,
-               dcFlushing,
-        output mshrValid, mshrPhase, mshrAddr, mshrLine, mshrIsStore, mshrCanBeInvalid,
-               mshrActiveListPtr,
-               victimRow, victimWay,
-               missHandlerArrayReq, missHandlerArrayIndex, missHandlerArrayWE,
-               missHandlerTagIn, missHandlerDataIn, missHandlerByteWE, missHandlerDirtyIn,
-               memReqValid, memReqWE, memReqAddr, memReqData,
-               mshrFlushComplete
+    modport FaDCacheArrayPortArbiter(
+    input
+        lsuCacheReq,
+        mshrCacheReq,
+        dcFlushing,
+    output
+        lsuCacheGrt,
+        mshrCacheGrt,
+        cacheArrayInSel,
+        cacheArrayOutSel,
+        cacheArrayInGrant
     );
 
-    // Controller modport - handles flush phases
-    modport Controller(
-        input  clk, rst,
-               mshrPhase, mshrValid,
-               searchBusy, mshrFlushComplete,
-               flushComplete,
-        output dcFlushing,
-               flushArrayReq, flushArrayIndex, flushArrayWE, flushTagIn, flushDirtyIn
+    modport FaDCacheArrayPortMultiplexer(
+    input
+        clk,
+        rst,
+        rstStart,
+        mshrCacheMuxIn,
+        lsuMuxIn,
+        tagArrayDataOut,
+        tagArrayValidOut,
+        dataArrayDataOut,
+        replArrayDataOut,
+        cacheArrayInSel,
+        cacheArrayOutSel,
+        cacheArrayInGrant,
+        dataArrayDirtyOut,
+        mshrAddr,
+        mshrValid,
+        mshrPhase,
+        mshrData,
+    output
+        mshrCacheMuxTagOut,
+        mshrCacheMuxDataOut,
+        lsuMuxTagOut,
+        lsuMuxDataOut,
+        tagArrayWE,
+        tagArrayWriteWay,
+        tagArrayIndexIn,
+        tagArrayDataIn,
+        tagArrayValidIn,
+        dataArrayWE,
+        dataArrayIndexIn,
+        dataArrayDataIn,
+        dataArrayDirtyIn,
+        dataArrayByteWE_In,
+        dataArrayWriteWay,
+        dataArrayReadWay,
+        dataArrayDoesReadEvictedWay,
+        replArrayWE,
+        replArrayIndexIn,
+        replArrayDataIn
     );
 
-    // Array modport - tag/data/dirty storage
-    modport Array(
-        input  clk, rst, rstStart,
-               arrayIndex,
-               arrayWE, arrayTagIn, arrayDataIn, arrayByteWE, arrayDirtyIn,
-        output arrayTagOut, arrayDataOut, arrayDirtyOut
+
+    modport FaDCacheMemoryReqPortArbiter(
+    input
+        mshrMemReq,
+    output
+        mshrMemGrt,
+        memInSel,
+        memValid
     );
 
-    // Top module modport - coordinates all submodules
-    modport Top(
-        input  clk, rst, rstStart,
-               // From SearchController
-               searchComplete, searchHit, searchHitRow, searchHitWay,
-               searchFoundInvalid, searchFirstInvalidRow, searchFirstInvalidWay,
-               searchBusy, searchArrayIndex,
-               // From MissHandler
-               mshrValid, mshrPhase, mshrAddr, mshrLine, mshrIsStore, mshrCanBeInvalid,
-               mshrActiveListPtr,
-               victimRow, victimWay,
-               missHandlerArrayReq, missHandlerArrayIndex, missHandlerArrayWE,
-               missHandlerTagIn, missHandlerDataIn, missHandlerByteWE, missHandlerDirtyIn,
-               memReqValid, memReqWE, memReqAddr, memReqData,
-               mshrFlushComplete,
-               // From Controller
-               dcFlushing, flushArrayReq, flushArrayIndex, flushArrayWE,
-               flushTagIn, flushDirtyIn,
-               // From Array
-               arrayTagOut, arrayDataOut, arrayDirtyOut,
-        output // To SearchController
-               searchStart, searchAddr, searchIsStore,
-               // To MissHandler
-               mshrAllocate, mshrAllocAddr, mshrAllocIsStore,
-               mshrAllocIsUncachable, mshrAllocActiveListPtr,
-               mshrAllocIsHit, mshrAllocHitData,
-               mshrMakeCanBeInvalid,
-               globalEvictPtr,
-               // To Controller
-               flushComplete,
-               // To Array (muxed signals)
-               arrayIndex, arrayWE, arrayTagIn, arrayDataIn, arrayByteWE, arrayDirtyIn,
-               // Hit processing
-               hitProcessingReq, hitProcessingRow, hitProcessingWay,
-               hitProcessingData, hitProcessingByteWE
+    modport FaDCacheMemoryReqPortMultiplexer(
+    input
+        memReqAck,
+        memSerial,
+        memWSerial,
+        mshrMemMuxIn,
+        memInSel,
+    output
+        memAddr,
+        memData,
+        memWE,
+        mshrMemMuxOut
+    );
+
+    modport FaDCacheMissHandler(
+    input
+        clk,
+        rst,
+        initMSHR,
+        initMSHR_Addr,
+        initMSHR_ActiveListPtr,
+        mshrCacheGrt,
+        mshrCacheMuxTagOut,
+        mshrCacheMuxDataOut,
+        mshrMemGrt,
+        mshrMemMuxOut,
+        memAccessResult,
+        memAccessResponse,
+        mshrCanBeInvalidDirect,
+        isAllocatedByStore,
+        isUncachable,
+        storedLineData,
+        storedLineByteWE,
+        dcFlushing,
+    output
+        mshrCacheReq,
+        mshrCacheMuxIn,
+        mshrMemReq,
+        mshrMemMuxIn,
+        mshrValid,
+        mshrAddr,
+        mshrPhase,
+        mshrData,
+        mshrFlushComplete
+    );
+
+    modport FaDCacheArray(
+    input
+        clk,
+        rst,
+        rstStart,
+        tagArrayWE,
+        tagArrayWriteWay,
+        tagArrayIndexIn,
+        tagArrayDataIn,
+        tagArrayValidIn,
+        dataArrayDataIn,
+        dataArrayIndexIn,
+        dataArrayDirtyIn,
+        dataArrayByteWE_In,
+        dataArrayWE,
+        dataArrayWriteWay,
+        dataArrayReadWay,
+        dataArrayDoesReadEvictedWay,
+        replArrayWE,
+        replArrayIndexIn,
+        replArrayDataIn,
+    output
+        tagArrayDataOut,
+        tagArrayValidOut,
+        dataArrayDataOut,
+        dataArrayDirtyOut,
+        replArrayDataOut
+    );
+
+
+
+    modport FaDCache(
+    input
+        clk,
+        rst,
+        lsuCacheGrt,
+        lsuMuxTagOut,
+        lsuMuxDataOut,
+        memAddr,
+        memData,
+        memWE,
+        memValid,
+        mshrValid,
+        mshrAddr,
+        mshrPhase,
+        dcFlushReqAck,
+        dcFlushComplete,
+    output
+        lsuCacheReq,
+        lsuMuxIn,
+        memReqAck,
+        memSerial,
+        memWSerial,
+        memAccessResponse,
+        initMSHR,
+        initMSHR_Addr,
+        initMSHR_ActiveListPtr,
+        isAllocatedByStore,
+        isUncachable,
+        mshrCanBeInvalidDirect,
+        storedLineData,
+        storedLineByteWE,
+        dcFlushReq,
+        flushComplete,
+        lsuCacheGrtReg
     );
 
 endinterface

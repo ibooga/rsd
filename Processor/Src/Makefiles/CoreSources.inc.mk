@@ -25,7 +25,6 @@ TYPES = \
 	Memory/MemoryMapTypes.sv \
 	RenameLogic/ActiveListIndexTypes.sv \
 	Cache/CacheSystemTypes.sv \
-	Cache/FaCacheTypes.sv \
 	Memory/MemoryTypes.sv \
 	Decoder/OpFormat.sv \
 	Decoder/MicroOp.sv \
@@ -150,6 +149,7 @@ CORE_MODULES = \
 	Cache/DCache.sv \
 	Cache/FaDCache.sv \
 	Cache/DCacheIF.sv \
+	Cache/FaDCacheIF.sv \
 	Cache/ICache.sv \
 	Cache/MemoryAccessController.sv \
 	Cache/CacheFlushManager.sv \

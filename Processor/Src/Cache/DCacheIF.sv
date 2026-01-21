@@ -49,8 +49,6 @@ input
     // Port arbiter input/output
     logic           lsuCacheReq[DCACHE_LSU_PORT_NUM];
     logic           lsuCacheGrt[DCACHE_LSU_PORT_NUM];
-    // Raw (un-gated) load request for cached hit detection in FA search
-    logic           dcReadReqRaw[DCACHE_LSU_READ_PORT_NUM];
     DCachePortMultiplexerIn lsuMuxIn[DCACHE_LSU_PORT_NUM];
     DCachePortMultiplexerTagOut lsuMuxTagOut[DCACHE_LSU_PORT_NUM];
     DCachePortMultiplexerDataOut lsuMuxDataOut[DCACHE_LSU_PORT_NUM];    // Data array outputs are pipelined.
@@ -126,34 +124,6 @@ input
     logic flushComplete;
     logic mshrFlushComplete;
 
-    // FA Search busy signal (for fully-associative cache mode)
-    // When TRUE, the FA search is in progress and results are not yet valid
-    // Indexed by logical LSU port (for FaDCache module)
-    logic faSearchBusy[DCACHE_LSU_PORT_NUM];
-
-    // FA Search busy signal indexed by physical array port (for arbiter)
-    // This is needed because the arbiter iterates over physical ports
-    logic faSearchBusyPhysical[DCACHE_ARRAY_PORT_NUM];
-
-    // FA Search complete signal (for fully-associative cache mode)
-    // When TRUE, the FA search has finished and hit/miss result is valid
-    logic faSearchComplete[DCACHE_LSU_PORT_NUM];
-
-    // Global victim selection signals (for FA cache)
-    // These are the pre-computed global victim row and way
-    DCacheIndexPath globalVictimRow;
-    DCacheWayPath globalVictimWay;
-
-    // MSHR reservation signals (for FA cache)
-    // Track which entries are reserved by each active MSHR
-    DCacheIndexPath mshrReservedRow[MSHR_NUM];
-    DCacheWayPath mshrReservedWay[MSHR_NUM];
-
-    // FA cache hit signals (for LRU update on cache hit)
-    logic faLsuHitDetected[DCACHE_LSU_PORT_NUM];
-    DCacheIndexPath faLsuHitRow[DCACHE_LSU_PORT_NUM];
-    DCacheWayPath faLsuHitWay[DCACHE_LSU_PORT_NUM];
-
     modport DCacheController(
     input
         clk,
@@ -175,8 +145,6 @@ input
         lsuCacheReq,
         mshrCacheReq,
         dcFlushing,
-        faSearchBusy,
-        faSearchBusyPhysical,
     output
         lsuCacheGrt,
         mshrCacheGrt,
@@ -192,8 +160,6 @@ input
         rstStart,
         mshrCacheMuxIn,
         lsuMuxIn,
-        lsuCacheReq,  // Added for cached hit detection in FA search
-        dcReadReqRaw, // Raw (un-gated) load request for cached hit detection
         tagArrayDataOut,
         tagArrayValidOut,
         dataArrayDataOut,
@@ -226,13 +192,7 @@ input
         dataArrayDoesReadEvictedWay,
         replArrayWE,
         replArrayIndexIn,
-        replArrayDataIn,
-        faSearchBusy,
-        faSearchBusyPhysical,
-        faSearchComplete,
-        faLsuHitDetected,
-        faLsuHitRow,
-        faLsuHitWay
+        replArrayDataIn
     );
 
 
@@ -279,8 +239,6 @@ input
         storedLineData,
         storedLineByteWE,
         dcFlushing,
-        globalVictimRow,
-        globalVictimWay,
     output
         mshrCacheReq,
         mshrCacheMuxIn,
@@ -290,9 +248,7 @@ input
         mshrAddr,
         mshrPhase,
         mshrData,
-        mshrFlushComplete,
-        mshrReservedRow,
-        mshrReservedWay
+        mshrFlushComplete
     );
 
     modport DCacheArray(
@@ -342,13 +298,6 @@ input
         mshrPhase,
         dcFlushReqAck,
         dcFlushComplete,
-        faSearchBusy,
-        faSearchComplete,
-        mshrReservedRow,
-        mshrReservedWay,
-        faLsuHitDetected,
-        faLsuHitRow,
-        faLsuHitWay,
     output
         lsuCacheReq,
         lsuMuxIn,
@@ -366,9 +315,7 @@ input
         storedLineByteWE,
         dcFlushReq,
         flushComplete,
-        lsuCacheGrtReg,
-        globalVictimRow,
-        globalVictimWay
+        lsuCacheGrtReg
     );
 
 endinterface
