@@ -1,0 +1,225 @@
+# Makefile.xrun - Cadence Xcelium (xrun) build for CacheSystem Unit Tests
+#
+# Usage:
+#   make -f Makefile.xrun                 # Build and run default tests (basic + contention)
+#   make -f Makefile.xrun run             # Run after build
+#   make -f Makefile.xrun run-all         # Run all test groups
+#   make -f Makefile.xrun run-dcache      # Run all DCache tests
+#   make -f Makefile.xrun run-basic       # Run only basic tests
+#   make -f Makefile.xrun run-mshr        # Run only MSHR tests
+#   make -f Makefile.xrun clean           # Clean build artifacts
+#
+
+UNIT_NAME         = CacheSystem
+TEST_BENCH_MODULE = Test$(UNIT_NAME)
+
+SOURCE_ROOT  = ../../../
+PROJECT_WORK = ../../../../Project/Cadence
+LIBRARY_WORK = $(PROJECT_WORK)/xcelium.d
+
+# Cadence xrun binary
+CADENCE_XRUN_BIN = xrun
+
+# Type definitions (order matters - dependencies first)
+TYPES = \
+	MicroArchConf.sv \
+	BasicTypes.sv \
+	Memory/MemoryMapTypes.sv \
+	RenameLogic/ActiveListIndexTypes.sv \
+	Cache/CacheSystemTypes.sv \
+	Memory/MemoryTypes.sv \
+	Decoder/OpFormat.sv \
+	Decoder/MicroOp.sv \
+	RegisterFile/BypassTypes.sv \
+	FetchUnit/FetchUnitTypes.sv \
+	LoadStoreUnit/LoadStoreUnitTypes.sv \
+	RenameLogic/RenameLogicTypes.sv \
+	Scheduler/SchedulerTypes.sv \
+	Pipeline/PipelineTypes.sv \
+
+# Test modules
+TEST_MODULES = \
+	Verification/TestBenchClockGenerator.sv \
+	Verification/UnitTest/CacheSystem/TestCacheSystem.sv \
+
+# RTL modules
+MODULES = \
+	ResetController.sv \
+	Primitives/LRU_Counter.sv \
+	Primitives/RAM.sv \
+	Primitives/FlipFlop.sv \
+	Primitives/Queue.sv \
+	Pipeline/FetchStage/NextPCStageIF.sv \
+	Pipeline/FetchStage/FetchStageIF.sv \
+	LoadStoreUnit/LoadStoreUnitIF.sv \
+	Cache/CacheSystemIF.sv \
+	Cache/DCacheIF.sv \
+	Cache/ICache.sv \
+	Cache/DCache.sv \
+	Cache/MemoryAccessController.sv \
+	Memory/Memory.sv \
+	Memory/MemoryLatencySimulator.sv \
+	ControllerIF.sv \
+	Recovery/RecoveryManagerIF.sv \
+	Verification/UnitTest/CacheSystem/TestCacheSystemTop.sv \
+
+# All source dependencies
+DEPS = \
+	$(TYPES:%=$(SOURCE_ROOT)%) \
+	$(MODULES:%=$(SOURCE_ROOT)%) \
+	$(TEST_MODULES:%=$(SOURCE_ROOT)%) \
+
+# RSD-specific defines
+RSD_DEFINITION = \
+	+define+RSD_FUNCTIONAL_SIMULATION \
+	+define+RSD_FUNCTIONAL_SIMULATION_CADENCE \
+	+define+RSD_VIVADO_SIMULATION \
+
+# Common xrun options
+XRUN_COMMON_OPTIONS = \
+	-64bit \
+	-nohistory \
+	-l xrun.log \
+	-xmlibdirpath $(PROJECT_WORK) \
+
+# Elaborate options (compile)
+XRUN_ELABORATE_OPTIONS = \
+	-sv \
+	-elaborate \
+	-top $(TEST_BENCH_MODULE) \
+	-timescale 1ps/1ps \
+	-access +rwc \
+	-incdir $(SOURCE_ROOT) \
+	-incdir $(SOURCE_ROOT)Verification/UnitTest/CacheSystem \
+	$(RSD_DEFINITION) \
+	$(XRUN_COMMON_OPTIONS) \
+
+# Simulate options (run)
+XRUN_SIMULATE_OPTIONS = \
+	-R \
+	$(XRUN_COMMON_OPTIONS) \
+
+# Test group defines (passed at elaborate time)
+TEST_GROUP_DEFINES =
+
+# ============================================================================
+# Targets
+# ============================================================================
+
+.PHONY: all build run run-all run-dcache run-icache run-contention
+.PHONY: run-basic run-multiway run-writeback run-byteenable run-mshr run-stress run-integrity
+.PHONY: clean help
+
+# Default: build with default test groups (basic + icache + contention)
+all: build run
+
+# Build only (elaborate)
+build: $(PROJECT_WORK)
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) $(TEST_GROUP_DEFINES) $(DEPS)
+	@echo "==== Build Successful ===="
+
+# Run (simulate)
+run:
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+# ============================================================================
+# Test Group Targets
+# ============================================================================
+
+# Run all tests
+run-all: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_ALL $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+# Run all DCache tests
+run-dcache: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_DCACHE_ALL $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+# Run all ICache tests
+run-icache: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_ICACHE_ALL $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+# Run all contention tests
+run-contention: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_CONTENTION_ALL $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+# Individual test group targets
+run-basic: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_GROUP_DCACHE_BASIC $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+run-multiway: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_GROUP_DCACHE_MULTIWAY $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+run-writeback: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_GROUP_DCACHE_WRITEBACK $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+run-byteenable: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_GROUP_DCACHE_BYTEENABLE $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+run-mshr: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_GROUP_DCACHE_MSHR $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+run-stress: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_GROUP_DCACHE_STRESS $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+run-integrity: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_GROUP_DCACHE_INTEGRITY $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+# Verbose mode - show detailed per-operation output
+run-verbose: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_ALL +define+TEST_VERBOSE $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+# Quiet mode - only show failures and summary
+run-quiet: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_ALL +define+TEST_QUIET $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
+# ============================================================================
+# Utilities
+# ============================================================================
+
+$(PROJECT_WORK):
+	mkdir -p $(PROJECT_WORK)
+
+clean:
+	rm -rf $(LIBRARY_WORK)
+	rm -f xrun.log xrun.history
+
+help:
+	@echo "CacheSystem Unit Test - Cadence Xcelium Makefile"
+	@echo ""
+	@echo "Build targets:"
+	@echo "  make -f Makefile.xrun           # Build and run default tests"
+	@echo "  make -f Makefile.xrun build     # Build only (elaborate)"
+	@echo "  make -f Makefile.xrun run       # Run after build"
+	@echo "  make -f Makefile.xrun clean     # Clean build artifacts"
+	@echo ""
+	@echo "Test group targets:"
+	@echo "  make -f Makefile.xrun run-all        # All tests (D1-D52, I1-I4, C1-C5)"
+	@echo "  make -f Makefile.xrun run-dcache     # All DCache tests"
+	@echo "  make -f Makefile.xrun run-icache     # All ICache tests"
+	@echo "  make -f Makefile.xrun run-contention # All contention tests"
+	@echo ""
+	@echo "Individual DCache test groups:"
+	@echo "  make -f Makefile.xrun run-basic      # Basic read/write tests (D1-D5)"
+	@echo "  make -f Makefile.xrun run-multiway   # Multi-way tests (D6-D10)"
+	@echo "  make -f Makefile.xrun run-writeback  # Write-back tests (D11-D14)"
+	@echo "  make -f Makefile.xrun run-byteenable # Byte-enable tests (D15-D20)"
+	@echo "  make -f Makefile.xrun run-mshr       # MSHR tests (D21-D26)"
+	@echo "  make -f Makefile.xrun run-stress     # Stress tests (D35-D40)"
+	@echo "  make -f Makefile.xrun run-integrity  # Data integrity tests (D46-D52)"
+	@echo ""
+	@echo "Verbosity options:"
+	@echo "  make -f Makefile.xrun run-verbose    # All tests with detailed output"
+	@echo "  make -f Makefile.xrun run-quiet      # All tests, failures only"
