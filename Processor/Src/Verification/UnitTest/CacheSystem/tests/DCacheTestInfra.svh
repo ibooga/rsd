@@ -189,10 +189,10 @@ task automatic print_test_summary();
 endtask
 
 // ============================================================================
-// DCache Helper Tasks
+// DCache Helper Tasks - Basic (single-shot, no retry)
 // ============================================================================
 
-// Issue a DCache read and wait for result
+// Issue a DCache read and wait for result (single attempt, no retry)
 task automatic dcache_read(
     input int port,
     input PhyAddrPath addr,
@@ -213,11 +213,12 @@ task automatic dcache_read(
     dcReadReq[port] = FALSE;
 
     `ifdef TEST_VERBOSE
-        $display("      [dcache_read] addr=0x%08h, hit=%b, data=0x%016h", addr, hit, data);
+        $display("      [dcache_read] addr=0x%08h, hit=%b, busy=%b, data=0x%016h",
+                 addr, hit, dcReadBusy[port], data);
     `endif
 endtask
 
-// Issue a DCache write and wait for result
+// Issue a DCache write and wait for result (single attempt, no retry)
 task automatic dcache_write(
     input PhyAddrPath addr,
     input DCacheLinePath data,
@@ -239,8 +240,8 @@ task automatic dcache_write(
     dcWriteReq = FALSE;
 
     `ifdef TEST_VERBOSE
-        $display("      [dcache_write] addr=0x%08h, data=0x%016h, byteEn=0x%02h, hit=%b",
-                 addr, data, byte_en, hit);
+        $display("      [dcache_write] addr=0x%08h, data=0x%016h, byteEn=0x%02h, hit=%b, busy=%b",
+                 addr, data, byte_en, hit, dcWriteBusy);
     `endif
 endtask
 
@@ -268,6 +269,192 @@ task automatic dcache_fill_line(
 
     dcache_read(port, addr, hit, data);
     if (!hit) wait_for_fill();
+endtask
+
+// ============================================================================
+// DCache Helper Tasks - Busy-Aware (with retry like processor replay)
+// ============================================================================
+
+// Maximum retry attempts before giving up (prevents infinite loops)
+parameter MAX_BUSY_RETRIES = 100;
+
+// Issue a DCache read with automatic retry when busy
+// This models the processor's replay behavior
+task automatic dcache_read_with_retry(
+    input int port,
+    input PhyAddrPath addr,
+    output logic hit,
+    output logic busy,
+    output DCacheLinePath data,
+    output int retry_count
+);
+    retry_count = 0;
+    busy = TRUE;
+
+    while (busy && retry_count < MAX_BUSY_RETRIES) begin
+        @(posedge clk);
+        #HOLD;
+        dcReadReq[port] = TRUE;
+        dcReadAddr[port] = addr;
+        dcReadUncachable[port] = FALSE;
+
+        @(posedge clk);
+        #HOLD;
+        hit = dcReadHit[port];
+        busy = dcReadBusy[port];
+        data = dcReadDataOut[port];
+        dcReadReq[port] = FALSE;
+
+        if (busy) begin
+            retry_count++;
+            // Wait a bit before retrying (model replay queue delay)
+            repeat(2) @(posedge clk);
+        end
+    end
+
+    `ifdef TEST_VERBOSE
+        $display("      [dcache_read_retry] addr=0x%08h, hit=%b, busy=%b, retries=%0d, data=0x%016h",
+                 addr, hit, busy, retry_count, data);
+    `endif
+endtask
+
+// Issue a DCache write with automatic retry when busy
+task automatic dcache_write_with_retry(
+    input PhyAddrPath addr,
+    input DCacheLinePath data,
+    input DCacheByteEnablePath byte_en,
+    output logic hit,
+    output logic busy,
+    output int retry_count
+);
+    retry_count = 0;
+    busy = TRUE;
+
+    while (busy && retry_count < MAX_BUSY_RETRIES) begin
+        @(posedge clk);
+        #HOLD;
+        dcWriteReq = TRUE;
+        dcWriteAddr = addr;
+        dcWriteData = data;
+        dcWriteByteWE = byte_en;
+        dcWriteUncachable = FALSE;
+
+        @(posedge clk);
+        #HOLD;
+        hit = dcWriteHit;
+        busy = dcWriteBusy;
+        dcWriteReq = FALSE;
+
+        if (busy) begin
+            retry_count++;
+            repeat(2) @(posedge clk);
+        end
+    end
+
+    `ifdef TEST_VERBOSE
+        $display("      [dcache_write_retry] addr=0x%08h, hit=%b, busy=%b, retries=%0d",
+                 addr, hit, busy, retry_count);
+    `endif
+endtask
+
+// Wait until DCache read port is not busy
+task automatic wait_dcache_read_not_busy(input int port, input int max_cycles = 100);
+    int cycles = 0;
+    while (dcReadBusy[port] && cycles < max_cycles) begin
+        @(posedge clk);
+        cycles++;
+    end
+    `ifdef TEST_VERBOSE
+        if (cycles > 0)
+            $display("      [wait_not_busy] port=%0d waited %0d cycles", port, cycles);
+    `endif
+endtask
+
+// Wait until DCache write port is not busy
+task automatic wait_dcache_write_not_busy(input int max_cycles = 100);
+    int cycles = 0;
+    while (dcWriteBusy && cycles < max_cycles) begin
+        @(posedge clk);
+        cycles++;
+    end
+endtask
+
+// Fill a cache line with retry support (for use under contention)
+task automatic dcache_fill_line_with_retry(
+    input int port,
+    input PhyAddrPath addr,
+    output int total_retries
+);
+    logic hit;
+    logic busy;
+    DCacheLinePath data;
+    int retry_count;
+
+    total_retries = 0;
+
+    // First read (will likely miss)
+    dcache_read_with_retry(port, addr, hit, busy, data, retry_count);
+    total_retries += retry_count;
+
+    if (!hit && !busy) begin
+        // Cache miss, wait for fill
+        wait_for_fill();
+
+        // Retry read to confirm hit
+        dcache_read_with_retry(port, addr, hit, busy, data, retry_count);
+        total_retries += retry_count;
+    end
+endtask
+
+// Issue simultaneous I$ and D$ requests with retry support
+// Returns when both requests have been accepted (not busy)
+task automatic issue_simultaneous_with_retry(
+    input PhyAddrPath ic_addr,
+    input PhyAddrPath dc_addr,
+    output logic ic_hit,
+    output logic dc_hit,
+    output int retries
+);
+    logic dc_busy;
+    int dc_retries;
+    logic [FETCH_WIDTH-1:0] ic_hit_vec;
+    InsnPath ic_data[FETCH_WIDTH];
+    DCacheLinePath dc_data;
+
+    retries = 0;
+    dc_busy = TRUE;
+
+    // Keep trying until DCache accepts the request
+    while (dc_busy && retries < MAX_BUSY_RETRIES) begin
+        // Issue both simultaneously
+        @(posedge clk);
+        #HOLD;
+        icNextReadAddrIn = ic_addr;
+        dcReadReq[0] = TRUE;
+        dcReadAddr[0] = dc_addr;
+        dcReadUncachable[0] = FALSE;
+
+        @(posedge clk);
+        #HOLD;
+        icRE = TRUE;
+
+        @(posedge clk);
+        #HOLD;
+        ic_hit = icReadHit[0];
+        dc_hit = dcReadHit[0];
+        dc_busy = dcReadBusy[0];
+        dcReadReq[0] = FALSE;
+
+        if (dc_busy) begin
+            retries++;
+            repeat(2) @(posedge clk);
+        end
+    end
+
+    `ifdef TEST_VERBOSE
+        $display("      [simultaneous_retry] ic_addr=0x%08h, dc_addr=0x%08h, ic_hit=%b, dc_hit=%b, retries=%0d",
+                 ic_addr, dc_addr, ic_hit, dc_hit, retries);
+    `endif
 endtask
 
 // ============================================================================

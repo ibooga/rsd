@@ -73,10 +73,11 @@ task automatic test_C1_simultaneous_misses();
 endtask
 
 // ---------------------------------------------------------------------------
-// C2: Alternating ICache and DCache misses
+// C2: Alternating ICache and DCache misses (with retry)
 // ---------------------------------------------------------------------------
 task automatic test_C2_alternating_misses();
     logic dc_hit;
+    logic dc_busy;
     DCacheLinePath dc_data;
     logic [FETCH_WIDTH-1:0] ic_hit;
     InsnPath ic_data[FETCH_WIDTH];
@@ -84,10 +85,12 @@ task automatic test_C2_alternating_misses();
     automatic int num_pairs = 4;
     int ic_final_hits = 0;
     int dc_final_hits = 0;
+    int total_retries = 0;
+    int retry_count;
 
     $display("      Alternating %0d I$/D$ miss pairs...", num_pairs);
 
-    // Alternate between ICache and DCache misses
+    // Alternate between ICache and DCache misses with retry support
     for (int i = 0; i < num_pairs; i++) begin
         automatic PhyAddrPath ic_addr = 32'h00004100 + (i * 32'h40);
         automatic PhyAddrPath dc_addr = 32'h00000300 + (i * 32'h100);
@@ -96,15 +99,16 @@ task automatic test_C2_alternating_misses();
         icache_read(ic_addr, ic_hit, ic_data);
         repeat(5) @(posedge clk);
 
-        // DCache miss
-        dcache_read(0, dc_addr, dc_hit, dc_data);
+        // DCache miss with retry
+        dcache_read_with_retry(0, dc_addr, dc_hit, dc_busy, dc_data, retry_count);
+        total_retries += retry_count;
         repeat(5) @(posedge clk);
     end
 
     // Wait for all fills
     wait_for_fill(CYCLE_MISS * num_pairs * 2);
 
-    // Verify all hit
+    // Verify all hit (with retry for DCache)
     for (int i = 0; i < num_pairs; i++) begin
         automatic PhyAddrPath ic_addr = 32'h00004100 + (i * 32'h40);
         automatic PhyAddrPath dc_addr = 32'h00000300 + (i * 32'h100);
@@ -112,16 +116,17 @@ task automatic test_C2_alternating_misses();
         icache_read(ic_addr, ic_hit, ic_data);
         if (ic_hit[0]) ic_final_hits++;
 
-        dcache_read(0, dc_addr, dc_hit, dc_data);
+        dcache_read_with_retry(0, dc_addr, dc_hit, dc_busy, dc_data, retry_count);
+        total_retries += retry_count;
         if (dc_hit) dc_final_hits++;
     end
 
     if (ic_final_hits == num_pairs && dc_final_hits == num_pairs)
-        report_pass("C2", $sformatf("Alternating: I$=%0d/%0d, D$=%0d/%0d hits",
-                                     ic_final_hits, num_pairs, dc_final_hits, num_pairs));
+        report_pass("C2", $sformatf("Alternating: I$=%0d/%0d, D$=%0d/%0d hits, %0d retries",
+                                     ic_final_hits, num_pairs, dc_final_hits, num_pairs, total_retries));
     else
-        report_fail("C2", $sformatf("Alternating: I$=%0d/%0d, D$=%0d/%0d hits",
-                                     ic_final_hits, num_pairs, dc_final_hits, num_pairs),
+        report_fail("C2", $sformatf("Alternating: I$=%0d/%0d, D$=%0d/%0d hits, %0d retries",
+                                     ic_final_hits, num_pairs, dc_final_hits, num_pairs, total_retries),
                     "Not all lines cached");
 endtask
 
@@ -206,62 +211,56 @@ task automatic test_C4_icache_during_dcache_fill();
 endtask
 
 // ---------------------------------------------------------------------------
-// C5: Sustained contention (stress test)
+// C5: Sustained contention (stress test with retry)
 // ---------------------------------------------------------------------------
 task automatic test_C5_sustained_contention();
     logic dc_hit;
+    logic dc_busy;
     DCacheLinePath dc_data;
     logic [FETCH_WIDTH-1:0] ic_hit;
     InsnPath ic_data[FETCH_WIDTH];
 
     automatic int num_rounds = 8;
     int successful_rounds = 0;
+    int total_retries = 0;
+    int round_retries;
 
-    $display("      Sustained contention: %0d rounds...", num_rounds);
+    $display("      Sustained contention: %0d rounds (with retry)...", num_rounds);
 
+    // Issue requests for all rounds with retry support
     for (int round = 0; round < num_rounds; round++) begin
         automatic PhyAddrPath ic_addr = 32'h00004300 + (round * 32'h40);
         automatic PhyAddrPath dc_addr = 32'h00000600 + (round * 32'h100);
 
-        // Issue both simultaneously
-        @(posedge clk);
-        #HOLD;
-        icNextReadAddrIn = ic_addr;
-        dcReadReq[0] = TRUE;
-        dcReadAddr[0] = dc_addr;
-        dcReadUncachable[0] = FALSE;
+        // Use retry-aware simultaneous issue
+        issue_simultaneous_with_retry(ic_addr, dc_addr, ic_hit[0], dc_hit, round_retries);
+        total_retries += round_retries;
 
-        @(posedge clk);
-        #HOLD;
-        icRE = TRUE;
-
-        @(posedge clk);
-        #HOLD;
-        dcReadReq[0] = FALSE;
-
-        // Brief wait, then next round (don't wait for full fill)
-        repeat(5) @(posedge clk);
+        // Brief wait between rounds to allow some MSHR progress
+        repeat(3) @(posedge clk);
     end
 
     // Wait for all fills to complete
     wait_for_fill(CYCLE_MISS * num_rounds);
 
-    // Verify all hit
+    // Verify all addresses now hit (with retry for verification too)
     for (int round = 0; round < num_rounds; round++) begin
         automatic PhyAddrPath ic_addr = 32'h00004300 + (round * 32'h40);
         automatic PhyAddrPath dc_addr = 32'h00000600 + (round * 32'h100);
+        int retry_count;
 
         icache_read(ic_addr, ic_hit, ic_data);
-        dcache_read(0, dc_addr, dc_hit, dc_data);
+        dcache_read_with_retry(0, dc_addr, dc_hit, dc_busy, dc_data, retry_count);
+        total_retries += retry_count;
 
         if (ic_hit[0] && dc_hit) successful_rounds++;
     end
 
     if (successful_rounds == num_rounds)
-        report_pass("C5", $sformatf("Sustained contention: %0d/%0d rounds OK",
-                                     successful_rounds, num_rounds));
+        report_pass("C5", $sformatf("Sustained contention: %0d/%0d OK, %0d retries",
+                                     successful_rounds, num_rounds, total_retries));
     else
-        report_fail("C5", $sformatf("Sustained contention: %0d/%0d rounds OK",
-                                     successful_rounds, num_rounds),
-                    "Some rounds failed to complete");
+        report_fail("C5", $sformatf("Sustained contention: %0d/%0d OK, %0d retries",
+                                     successful_rounds, num_rounds, total_retries),
+                    "Some rounds failed even with retries");
 endtask
