@@ -13,13 +13,18 @@ ISE_PROJECT_ROOT = ../../../../Project/Synplify/$(UNIT_NAME)/pr_1/
 # TYPES には型定義を含む package を含んだファイルを指定する．
 # ファイルごとの依存関係に気をつけて，依存先が依存元より前にくるようにならべること．
 TYPES = \
+	MicroArchConf.sv \
 	BasicTypes.sv \
+	Memory/MemoryMapTypes.sv \
+	RenameLogic/ActiveListIndexTypes.sv \
 	Cache/CacheSystemTypes.sv \
+	Memory/MemoryTypes.sv \
 	Decoder/OpFormat.sv \
 	Decoder/MicroOp.sv \
 	RegisterFile/BypassTypes.sv \
-	RenameLogic/RenameLogicTypes.sv \
+	FetchUnit/FetchUnitTypes.sv \
 	LoadStoreUnit/LoadStoreUnitTypes.sv \
+	RenameLogic/RenameLogicTypes.sv \
 	Scheduler/SchedulerTypes.sv \
 	Pipeline/PipelineTypes.sv \
 
@@ -35,16 +40,20 @@ MODULES = \
 	ResetController.sv \
 	Primitives/LRU_Counter.sv \
 	Primitives/RAM.sv \
+	Primitives/FlipFlop.sv \
+	Primitives/Queue.sv \
+	Pipeline/FetchStage/NextPCStageIF.sv \
 	Pipeline/FetchStage/FetchStageIF.sv \
-	Pipeline/MemoryBackEnd/MemoryAccessStageIF.sv \
 	LoadStoreUnit/LoadStoreUnitIF.sv \
 	Cache/CacheSystemIF.sv \
-	Cache/DCache.sv \
-	Cache/DCacheFiller.sv \
+	Cache/DCacheIF.sv \
 	Cache/ICache.sv \
-	Cache/ICacheFiller.sv \
-	Cache/CachePrimitives.sv \
-	Cache/Memory.sv \
+	Cache/DCache.sv \
+	Cache/MemoryAccessController.sv \
+	Memory/Memory.sv \
+	Memory/MemoryLatencySimulator.sv \
+	ControllerIF.sv \
+	Recovery/RecoveryManagerIF.sv \
 	Verification/UnitTest/CacheSystem/TestCacheSystemTop.sv \
 
 # 合成時に、特定の警告を非表示にする
