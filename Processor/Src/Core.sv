@@ -209,6 +209,11 @@ output
         RecoveryManager recoveryManager( recoveryManagerIF, activeListIF, csrUnitIF, ctrlIF, perfCounterIF );
 
     CSR_Unit csrUnit(csrUnitIF, perfCounterIF);
+
+    // Wire CSR cache control to CacheSystemIF
+    assign cacheSystemIF.dcacheFA_Mode = csrUnitIF.cacheFA_Mode;
+    assign cacheSystemIF.dcacheFA_ModeChanged = csrUnitIF.cacheFA_ModeChanged;
+
     CacheFlushManager cacheFlushManager( cacheFlushManagerIF, cacheSystemIF );
     InterruptController interruptCtrl(csrUnitIF, ctrlIF, npStageIF, recoveryManagerIF);
     IO_Unit ioUnit(ioUnitIF, csrUnitIF);

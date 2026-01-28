@@ -64,7 +64,7 @@ module CacheFlushManager(
             nextPhase = PHASE_FREE;
         end
         PHASE_FREE: begin
-            if (port.cacheFlushReq) begin
+            if (port.cacheFlushReq || cacheSystem.dcacheFA_ModeChanged) begin
                 nextPhase = PHASE_SEND_REQUEST;
             end
         end

@@ -30,8 +30,12 @@ interface CacheSystemIF( input logic clk, rst );
     logic dcFlushComplete;
     logic dcFlushReq;
     logic flushComplete;
-    
-    
+
+    // Cache mode control from CSR
+    logic dcacheFA_Mode;
+    logic dcacheFA_ModeChanged;
+
+
     modport ICache(
     input
         clk,
@@ -55,6 +59,7 @@ interface CacheSystemIF( input logic clk, rst );
         dcMemAccessResponse,
         dcFlushReq,
         flushComplete,
+        dcacheFA_Mode,
     output
         dcMemAccessReq,
         dcFlushReqAck,
@@ -81,6 +86,7 @@ interface CacheSystemIF( input logic clk, rst );
         icFlushComplete,
         dcFlushReqAck,
         dcFlushComplete,
+        dcacheFA_ModeChanged,
     output
         icFlushReq,
         dcFlushReq,

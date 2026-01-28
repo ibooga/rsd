@@ -56,6 +56,10 @@ interface CSR_UnitIF(
     FFlags_Path fflagsData;
 `endif
 
+    // Cache mode control
+    logic cacheFA_Mode;         // Current cache FA mode
+    logic cacheFA_ModeChanged;  // Pulse when mode changes (triggers flush)
+
     modport MemoryExecutionStage(
     input
         clk, rst, rstStart,
@@ -132,7 +136,7 @@ interface CSR_UnitIF(
         fflagsWE,
         fflagsData,
 `endif
-    output 
+    output
 `ifdef RSD_MARCH_FP_PIPE
         fflags,
         frm,
@@ -140,7 +144,9 @@ interface CSR_UnitIF(
         csrWholeOut,
         csrReadOut,
         excptTargetAddr,
-        externalInterruptCodeInCSR
+        externalInterruptCodeInCSR,
+        cacheFA_Mode,
+        cacheFA_ModeChanged
     );
 
     modport InterruptController(

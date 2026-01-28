@@ -36,6 +36,10 @@ import MemoryMapTypes::*;
 import LoadStoreUnitTypes::*;
 import ActiveListIndexTypes::*;
 
+// Configurable delay for FA search simulation
+// 0 = no delay (original behavior), N = N extra cycles before hit/miss visible
+localparam FADCACHE_SEARCH_DELAY_CYCLES = 0;
+
 // Merge stored data and fetched line.
 function automatic void FaMergeStoreDataToLine(
     output DCacheLinePath dstLine,
@@ -330,14 +334,16 @@ module FaDCacheArrayPortArbiter(FaDCacheIF.FaDCacheArrayPortArbiter port);
         end
 
         // Merge inputs.
+        // NOTE: We no longer block grants during pending delay.
+        // The pending result mechanism uses fake mshrConflict to trigger replays.
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
             if (port.dcFlushing) begin
                 // Only MSHRs can be processed during flush.
                 req[r] = FALSE;
             end
             else begin
-            req[r] = port.lsuCacheReq[r];
-        end
+                req[r] = port.lsuCacheReq[r];
+            end
         end
         for (int r = 0; r < MSHR_NUM; r++) begin
             req[r + DCACHE_LSU_PORT_NUM] = port.mshrCacheReq[r];
@@ -427,6 +433,55 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
     // 置き換え情報のインデクスが被ってるかどうか
     logic isReplSameIndex[DCACHE_ARRAY_PORT_NUM];
 
+    // --- Pending Result Cache for Delay Mechanism ---
+    // Caches the tag comparison result on first access so replays use the same result.
+    // This ensures the delay doesn't change the cache's hit/miss behavior.
+    // State per LSU port (loads + stores)
+    logic pendingResultValid[DCACHE_LSU_PORT_NUM];
+    DCacheTagPath pendingResultTag[DCACHE_LSU_PORT_NUM];
+    DCacheIndexPath pendingResultIndex[DCACHE_LSU_PORT_NUM];
+    logic pendingResultHit[DCACHE_LSU_PORT_NUM];
+    DCacheWayPath pendingResultHitWay[DCACHE_LSU_PORT_NUM];
+    logic pendingResultMshrConflict[DCACHE_LSU_PORT_NUM];
+    logic pendingResultMshrReadHit[DCACHE_LSU_PORT_NUM];
+    logic pendingResultMshrAddrHit[DCACHE_LSU_PORT_NUM];
+    MSHR_IndexPath pendingResultMshrID[DCACHE_LSU_PORT_NUM];
+    DCacheLinePath pendingResultMshrData[DCACHE_LSU_PORT_NUM];
+
+    // Delay counter per LSU port
+    logic [5:0] pendingDelayCounter[DCACHE_LSU_PORT_NUM];  // Supports up to 63 cycle delay
+
+    // Combinational signals for replay detection
+    logic usePendingResult[DCACHE_LSU_PORT_NUM];
+    logic pendingDelayActive[DCACHE_LSU_PORT_NUM];
+    logic pendingDelayComplete[DCACHE_LSU_PORT_NUM];
+    logic currentReqValid[DCACHE_LSU_PORT_NUM];
+    DCacheTagPath currentReqTag[DCACHE_LSU_PORT_NUM];
+    DCacheIndexPath currentReqIndex[DCACHE_LSU_PORT_NUM];
+
+    // ============================================
+    // Real Hit/Miss Monitoring (independent of delay mechanism)
+    // ============================================
+    // These counters capture the ACTUAL tag comparison result (repIsHit[p])
+    // at the moment a request enters TAG stage, before any delay processing.
+    // This gives accurate cache hit/miss rates for performance analysis.
+
+    // Accumulated counters (all accesses including replays)
+    DataPath realLoadHitCount;
+    DataPath realLoadMissCount;
+    DataPath realStoreHitCount;
+    DataPath realStoreMissCount;
+
+    // Unique access counters (first access only, filtered by no MSHR conflict)
+    // These count each unique address access only once
+    DataPath uniqueLoadHitCount;
+    DataPath uniqueLoadMissCount;
+    DataPath uniqueStoreHitCount;
+    DataPath uniqueStoreMissCount;
+
+    // Edge detection for new requests entering TAG stage
+    logic prevGrantTagStg[DCACHE_ARRAY_PORT_NUM];
+
     always_ff @(posedge port.clk) begin
 
 
@@ -453,6 +508,170 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                 portOutRegTagStg[i] <= port.cacheArrayOutSel[i];
                 portOutRegDataStg[i] <= portOutRegTagStg[i];
             end
+        end
+
+        // Pending result state machine (per LSU port)
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+            if (port.rst) begin
+                pendingResultValid[r] <= FALSE;
+                pendingDelayCounter[r] <= '0;
+                pendingResultTag[r] <= '0;
+                pendingResultIndex[r] <= '0;
+                pendingResultHit[r] <= FALSE;
+                pendingResultHitWay[r] <= '0;
+                pendingResultMshrConflict[r] <= FALSE;
+                pendingResultMshrReadHit[r] <= FALSE;
+                pendingResultMshrAddrHit[r] <= FALSE;
+                pendingResultMshrID[r] <= '0;
+                pendingResultMshrData[r] <= '0;
+            end
+            else if (FADCACHE_SEARCH_DELAY_CYCLES == 0) begin
+                // No delay mode - no pending results needed
+                pendingResultValid[r] <= FALSE;
+            end
+            else begin
+                if (currentReqValid[r] && !pendingResultValid[r]) begin
+                    // FIRST ACCESS: Capture result and start delay
+                    // Find which array port is serving this LSU port
+                    for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                        if (portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
+                            pendingResultValid[r] <= TRUE;
+                            pendingResultTag[r] <= muxInReg[p].tagDataIn;
+                            pendingResultIndex[r] <= muxInReg[p].indexIn;
+                            pendingResultHit[r] <= repIsHit[p];
+                            pendingResultHitWay[r] <= repHitWay[p];
+                            pendingResultMshrConflict[r] <= mshrConflict[p];
+                            pendingResultMshrReadHit[r] <= mshrReadHit[p];
+                            pendingResultMshrAddrHit[r] <= mshrAddrHit[p];
+                            pendingResultMshrID[r] <= mshrAddrHitMSHRID[p];
+                            pendingResultMshrData[r] <= mshrReadData[p];
+                            pendingDelayCounter[r] <= FADCACHE_SEARCH_DELAY_CYCLES;
+                        end
+                    end
+                end
+                else if (pendingResultValid[r]) begin
+                    if (pendingDelayCounter[r] > 0) begin
+                        // Delay counting down
+                        pendingDelayCounter[r] <= pendingDelayCounter[r] - 1;
+                    end
+                    else if (usePendingResult[r]) begin
+                        // Delay complete AND replay arrived - clear entry
+                        pendingResultValid[r] <= FALSE;
+                    end
+                    // NOTE: When a different address arrives while a pending result exists,
+                    // we do NOT overwrite the pending result. The new instruction will
+                    // get tagHit=FALSE (from muxTagOut logic) and replay until the
+                    // pending result slot is freed by the original instruction.
+                    // This prevents the deadlock where two instructions keep overwriting
+                    // each other's pending results indefinitely.
+                end
+            end
+        end
+
+        // ============================================
+        // Real Hit/Miss Counter Logic
+        // ============================================
+        // Count actual cache hits/misses based on immediate tag comparison (repIsHit),
+        // independent of the delay mechanism. This captures TRUE cache behavior.
+
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            if (port.rst) begin
+                prevGrantTagStg[p] <= FALSE;
+            end
+            else begin
+                prevGrantTagStg[p] <= portInRegGrantTagStg[p];
+            end
+        end
+
+        if (port.rst) begin
+            realLoadHitCount <= '0;
+            realLoadMissCount <= '0;
+            realStoreHitCount <= '0;
+            realStoreMissCount <= '0;
+            uniqueLoadHitCount <= '0;
+            uniqueLoadMissCount <= '0;
+            uniqueStoreHitCount <= '0;
+            uniqueStoreMissCount <= '0;
+        end
+        else begin
+            // Temporary increment flags for this cycle
+            logic incLoadHit, incLoadMiss, incStoreHit, incStoreMiss;
+            logic incUniqueLoadHit, incUniqueLoadMiss, incUniqueStoreHit, incUniqueStoreMiss;
+            incLoadHit = FALSE;
+            incLoadMiss = FALSE;
+            incStoreHit = FALSE;
+            incStoreMiss = FALSE;
+            incUniqueLoadHit = FALSE;
+            incUniqueLoadMiss = FALSE;
+            incUniqueStoreHit = FALSE;
+            incUniqueStoreMiss = FALSE;
+
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                // Detect rising edge: new request just entered TAG stage
+                if (portInRegGrantTagStg[p] && !prevGrantTagStg[p]) begin
+                    // Identify request type from portInRegTagStg[p]
+                    // This holds cacheArrayInSel - the request index assigned to this port
+                    // Indices 0 to DCACHE_LSU_READ_PORT_NUM-1 are loads
+                    // Index DCACHE_LSU_WRITE_PORT_BEGIN is store
+                    // Indices >= DCACHE_LSU_PORT_NUM are MSHRs (don't count)
+
+                    // Check if this is a replay:
+                    // 1. usePendingResult[r] - replay during pending delay
+                    // 2. mshrConflict[p] - replay due to MSHR conflict (address being fetched)
+                    // Only count FIRST access, not replays
+                    logic isReplayLoad, isReplayStore;
+                    isReplayLoad = FALSE;
+                    isReplayStore = FALSE;
+
+                    if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
+                        // Check both pending delay replays and MSHR conflict replays
+                        if (usePendingResult[portInRegTagStg[p]] || mshrConflict[p]) begin
+                            if (portInRegTagStg[p] < DCACHE_LSU_READ_PORT_NUM) begin
+                                isReplayLoad = TRUE;
+                            end
+                            else if (portInRegTagStg[p] == DCACHE_LSU_WRITE_PORT_BEGIN) begin
+                                isReplayStore = TRUE;
+                            end
+                        end
+                    end
+
+                    if (portInRegTagStg[p] < DCACHE_LSU_READ_PORT_NUM && !isReplayLoad) begin
+                        // This is a first-access load request - count it
+                        if (repIsHit[p]) begin
+                            incLoadHit = TRUE;
+                            incUniqueLoadHit = TRUE;
+                        end
+                        else begin
+                            incLoadMiss = TRUE;
+                            incUniqueLoadMiss = TRUE;
+                        end
+                    end
+                    else if (portInRegTagStg[p] == DCACHE_LSU_WRITE_PORT_BEGIN && !isReplayStore) begin
+                        // This is a first-access store request - count it
+                        if (repIsHit[p]) begin
+                            incStoreHit = TRUE;
+                            incUniqueStoreHit = TRUE;
+                        end
+                        else begin
+                            incStoreMiss = TRUE;
+                            incUniqueStoreMiss = TRUE;
+                        end
+                    end
+                    // MSHRs (indices >= DCACHE_LSU_PORT_NUM) - don't count as load/store
+                end
+            end
+
+            // Update all access counters
+            realLoadHitCount <= realLoadHitCount + (incLoadHit ? 1 : 0);
+            realLoadMissCount <= realLoadMissCount + (incLoadMiss ? 1 : 0);
+            realStoreHitCount <= realStoreHitCount + (incStoreHit ? 1 : 0);
+            realStoreMissCount <= realStoreMissCount + (incStoreMiss ? 1 : 0);
+
+            // Update unique access counters
+            uniqueLoadHitCount <= uniqueLoadHitCount + (incUniqueLoadHit ? 1 : 0);
+            uniqueLoadMissCount <= uniqueLoadMissCount + (incUniqueLoadMiss ? 1 : 0);
+            uniqueStoreHitCount <= uniqueStoreHitCount + (incUniqueStoreHit ? 1 : 0);
+            uniqueStoreMissCount <= uniqueStoreMissCount + (incUniqueStoreMiss ? 1 : 0);
         end
     end
 
@@ -540,20 +759,112 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                     repIsHit[p] = TRUE;
                 end
             end
+
         end
 
-        // Tag array outputs
+        // --- Replay detection logic (per LSU port) ---
+        // Detect if current request matches a pending result (replay detection)
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+            usePendingResult[r] = FALSE;
+            currentReqValid[r] = FALSE;
+            currentReqTag[r] = '0;
+            currentReqIndex[r] = '0;
+
+            // Find if this LSU port has a granted request in TAG stage
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
+                    currentReqValid[r] = TRUE;
+                    currentReqTag[r] = muxInReg[p].tagDataIn;
+                    currentReqIndex[r] = muxInReg[p].indexIn;
+
+                    // Check if this matches a pending result (replay)
+                    if (pendingResultValid[r] &&
+                        pendingResultTag[r] == muxInReg[p].tagDataIn &&
+                        pendingResultIndex[r] == muxInReg[p].indexIn) begin
+                        usePendingResult[r] = TRUE;
+                    end
+                end
+            end
+
+            pendingDelayActive[r] = pendingResultValid[r] && (pendingDelayCounter[r] > 0);
+            pendingDelayComplete[r] = pendingResultValid[r] && (pendingDelayCounter[r] == 0);
+
+            // Export pending search active signal
+            port.pendingSearchActive[r] = pendingDelayActive[r];
+        end
+
+        // Export real hit/miss counters
+        port.realLoadHitCount = realLoadHitCount;
+        port.realLoadMissCount = realLoadMissCount;
+        port.realStoreHitCount = realStoreHitCount;
+        port.realStoreMissCount = realStoreMissCount;
+
+        // Export unique access counters
+        port.uniqueLoadHitCount = uniqueLoadHitCount;
+        port.uniqueLoadMissCount = uniqueLoadMissCount;
+        port.uniqueStoreHitCount = uniqueStoreHitCount;
+        port.uniqueStoreMissCount = uniqueStoreMissCount;
+
+        // Tag array outputs with pending result support
         for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
+            // Default: read from tag array
             for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
                 muxTagOut[r].tagDataOut[w] = tagArrayDataOutTmp[w][ portOutRegTagStg[r] ];
                 muxTagOut[r].tagValidOut[w] = tagArrayValidOutTmp[w][ portOutRegTagStg[r] ];
             end
-            muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
-            muxTagOut[r].mshrConflict = mshrConflict[ portOutRegTagStg[r] ];
-            muxTagOut[r].mshrReadHit = mshrReadHit[ portOutRegTagStg[r] ];
-            muxTagOut[r].mshrAddrHit = mshrAddrHit[ portOutRegTagStg[r] ];
-            muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[ portOutRegTagStg[r] ];
-            muxTagOut[r].mshrReadData = mshrReadData[ portOutRegTagStg[r] ];
+
+            if (r < DCACHE_LSU_PORT_NUM) begin
+                // LSU port - may have pending result
+                if (FADCACHE_SEARCH_DELAY_CYCLES == 0) begin
+                    // No delay - original behavior
+                    muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrAddrHit = mshrAddrHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
+                end
+                else if (usePendingResult[r] && pendingDelayComplete[r]) begin
+                    // REPLAY + DELAY COMPLETE: Deliver cached result
+                    muxTagOut[r].tagHit = pendingResultHit[r];
+                    muxTagOut[r].mshrConflict = pendingResultMshrConflict[r];
+                    muxTagOut[r].mshrReadHit = pendingResultMshrReadHit[r];
+                    muxTagOut[r].mshrAddrHit = pendingResultMshrAddrHit[r];
+                    muxTagOut[r].mshrAddrHitMSHRID = pendingResultMshrID[r];
+                    muxTagOut[r].mshrReadData = pendingResultMshrData[r];
+                end
+                else if (currentReqValid[r]) begin
+                    // Request in progress but delay not complete
+                    // Either first access (delay starting) or replay during delay
+                    // Set tagHit = FALSE to force replay
+                    // Set mshrConflict = TRUE to block MSHR allocation during delay
+                    muxTagOut[r].tagHit = FALSE;
+                    muxTagOut[r].mshrConflict = TRUE;  // Block MSHR allocation during delay
+                    muxTagOut[r].mshrReadHit = FALSE;
+                    muxTagOut[r].mshrAddrHit = FALSE;
+                    muxTagOut[r].mshrAddrHitMSHRID = '0;
+                    muxTagOut[r].mshrReadData = '0;
+                end
+                else begin
+                    // No request on this port - use original values
+                    // (Don't block other operations with fake mshrConflict)
+                    muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrAddrHit = mshrAddrHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
+                end
+            end
+            else begin
+                // MSHR port - no delay, always use fresh result
+                muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
+                muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
+                muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
+                muxTagOut[r].mshrAddrHit = mshrAddrHit[portOutRegTagStg[r]];
+                muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
+                muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
+            end
         end
 
 
@@ -996,9 +1307,26 @@ module FaDCache(
     end
 
     `RSD_STATIC_ASSERT(
-        $bits(LSQ_BlockDataPath) <= $bits(DCacheLinePath), 
+        $bits(LSQ_BlockDataPath) <= $bits(DCacheLinePath),
         "The width of a DCache line must be same or greater than that of an LSQ block."
     );
+
+`ifndef RSD_SYNTHESIS
+    // Monitor cache FA mode changes from CSR
+    logic prevFA_Mode;
+    always_ff @(posedge port.clk) begin
+        if (port.rst) begin
+            prevFA_Mode <= 1'b0;
+        end
+        else begin
+            prevFA_Mode <= cacheSystem.dcacheFA_Mode;
+            if (prevFA_Mode != cacheSystem.dcacheFA_Mode) begin
+                $display("[FaDCache] Cache mode changed: FA_Mode = %0d (0=SA, 1=FA)",
+                         cacheSystem.dcacheFA_Mode);
+            end
+        end
+    end
+`endif
 
     always_comb begin
 
@@ -1106,11 +1434,12 @@ module FaDCache(
     always_comb begin
 
         // Read requests from a memory execution stage.
+        // NOTE: During pending delay, muxTagOut sets mshrConflict=TRUE to block MSHR allocation
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
-            missReq[i] = 
-                !hit[i] && 
-                !port.lsuMuxTagOut[i].mshrConflict && 
-                dcReadReqReg[i] && 
+            missReq[i] =
+                !hit[i] &&
+                !port.lsuMuxTagOut[i].mshrConflict &&  // Blocks during pending delay
+                dcReadReqReg[i] &&
                 lsuCacheGrtReg[i];
             missAddr[i] = dcReadAddrRegTagStg[i];
             missIsUncachable[i] = dcReadUncachableReg[i];
@@ -1118,9 +1447,11 @@ module FaDCache(
         end
 
         // Write requests from a store queue committer.
+        // NOTE: During pending delay, muxTagOut sets mshrConflict=TRUE to block MSHR allocation
         for (int i = DCACHE_LSU_WRITE_PORT_BEGIN; i < DCACHE_LSU_WRITE_PORT_NUM + DCACHE_LSU_READ_PORT_NUM; i++) begin
             assert(DCACHE_LSU_WRITE_PORT_NUM == 1);
-            missReq[i] = !hit[i] && !port.lsuMuxTagOut[i].mshrConflict && dcWriteReqReg && lsuCacheGrtReg[i];
+            missReq[i] = !hit[i] && !port.lsuMuxTagOut[i].mshrConflict &&
+                         dcWriteReqReg && lsuCacheGrtReg[i];
             missAddr[i] = dcWriteAddrReg;
             missIsUncachable[i] = dcWriteUncachableReg;
             missActiveListPtr[i] = '0;
@@ -1227,6 +1558,8 @@ module FaDCache(
         port.lsuCacheGrtReg = lsuCacheGrtReg;
 
         // Output control signals
+        // Busy when there's an MSHR conflict (including fake conflict during pending delay)
+        // Note: muxTagOut sets mshrConflict=TRUE during pending delay to force replays
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
             lsu.dcReadBusy[i] = mshrConflict[i];
         end
@@ -1296,6 +1629,52 @@ module FaDCache(
         port.dcFlushReq = cacheSystem.dcFlushReq;
         port.flushComplete = cacheSystem.flushComplete;
     end
+
+    // ============================================
+    // Simulation: Display Real Hit/Miss Statistics
+    // ============================================
+`ifndef RSD_SYNTHESIS
+    final begin
+        $display("");
+        $display("=== FaDCache Real Hit/Miss Statistics ===");
+        $display("(Based on actual tag comparison, independent of delay mechanism)");
+        $display("Search Delay Cycles: %0d", FADCACHE_SEARCH_DELAY_CYCLES);
+        $display("");
+        $display("--- All Accesses (including replays) ---");
+        $display("Load Hits:   %0d", port.realLoadHitCount);
+        $display("Load Misses: %0d", port.realLoadMissCount);
+        $display("Store Hits:  %0d", port.realStoreHitCount);
+        $display("Store Misses: %0d", port.realStoreMissCount);
+        if ((port.realLoadHitCount + port.realLoadMissCount) > 0) begin
+            $display("Load Hit Rate:  %0.2f%%",
+                100.0 * real'(port.realLoadHitCount) /
+                real'(port.realLoadHitCount + port.realLoadMissCount));
+        end
+        if ((port.realStoreHitCount + port.realStoreMissCount) > 0) begin
+            $display("Store Hit Rate: %0.2f%%",
+                100.0 * real'(port.realStoreHitCount) /
+                real'(port.realStoreHitCount + port.realStoreMissCount));
+        end
+        $display("");
+        $display("--- Unique Accesses (first access only, no MSHR conflict) ---");
+        $display("Load Hits:   %0d", port.uniqueLoadHitCount);
+        $display("Load Misses: %0d", port.uniqueLoadMissCount);
+        $display("Store Hits:  %0d", port.uniqueStoreHitCount);
+        $display("Store Misses: %0d", port.uniqueStoreMissCount);
+        if ((port.uniqueLoadHitCount + port.uniqueLoadMissCount) > 0) begin
+            $display("Load Hit Rate:  %0.2f%%",
+                100.0 * real'(port.uniqueLoadHitCount) /
+                real'(port.uniqueLoadHitCount + port.uniqueLoadMissCount));
+        end
+        if ((port.uniqueStoreHitCount + port.uniqueStoreMissCount) > 0) begin
+            $display("Store Hit Rate: %0.2f%%",
+                100.0 * real'(port.uniqueStoreHitCount) /
+                real'(port.uniqueStoreHitCount + port.uniqueStoreMissCount));
+        end
+        $display("==========================================");
+        $display("");
+    end
+`endif
 
 endmodule : FaDCache
 

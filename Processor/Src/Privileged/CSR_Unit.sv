@@ -71,6 +71,7 @@ module CSR_Unit(
             CSR_NUM_FRM:    rv = csrReg.fcsr.frm;
             CSR_NUM_FCSR:   rv = csrReg.fcsr;
 `endif
+            CSR_NUM_MCACHECTL:  rv = csrReg.mcachectl;
             default:          rv = '0;
         endcase 
 
@@ -158,6 +159,7 @@ module CSR_Unit(
                 CSR_NUM_FRM:        csrNext.fcsr.frm = Rounding_Mode'(wv);
                 CSR_NUM_FCSR:       csrNext.fcsr = FFlags_Path'(wv);
 `endif
+                CSR_NUM_MCACHECTL:  csrNext.mcachectl = wv;
                 default:            wv = '0;    // dummy
             endcase 
         end
@@ -183,6 +185,10 @@ module CSR_Unit(
         end
 
         port.csrWholeOut = csrReg;
+
+        // Cache mode control outputs
+        port.cacheFA_Mode = csrReg.mcachectl.fa_mode;
+        port.cacheFA_ModeChanged = (csrReg.mcachectl.fa_mode != csrNext.mcachectl.fa_mode);
     end
 
     `RSD_ASSERT_CLK(

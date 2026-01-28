@@ -119,6 +119,12 @@ typedef struct packed {
     FFlags_Path fflags;
 } CSR_FCSR_Path;
 
+// Custom Machine Cache Control CSR
+typedef struct packed {
+    logic [30:0] reserved;  // 31:1 - Reserved for future use
+    logic fa_mode;          // 0    - 0=set-associative, 1=fully-associative
+} CSR_MCACHECTL_Path;
+
 localparam logic [1:0] CSR_MTVEC_BASE_PADDING = 2'b0;
 
 // All members have 32bit width
@@ -135,6 +141,7 @@ typedef union packed {
     DataPath mcycle;
     DataPath minstret;
     CSR_FCSR_Path fcsr;
+    CSR_MCACHECTL_Path mcachectl;
 } CSR_ValuePath;
 
 typedef struct packed {
@@ -153,6 +160,7 @@ typedef struct packed {
 `ifdef RSD_MARCH_FP_PIPE
     CSR_FCSR_Path fcsr;
 `endif
+    CSR_MCACHECTL_Path mcachectl;
 } CSR_BodyPath;
 
 //
@@ -276,6 +284,9 @@ localparam CSR_NUM_DSCRATCH  = 12'h7B2; // Debug scratch register.
 localparam CSR_NUM_FFLAGS    = 12'h001; // FP accrued exceptions.
 localparam CSR_NUM_FRM       = 12'h002; // FP dynamic rounding mode.
 localparam CSR_NUM_FCSR      = 12'h003; // FP CSR (frm + fflags)
+
+// Custom Machine Cache Control CSR (custom M-mode read/write)
+localparam CSR_NUM_MCACHECTL = 12'h7C0;
 
 endpackage
 

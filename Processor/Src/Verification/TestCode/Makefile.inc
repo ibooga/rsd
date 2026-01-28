@@ -63,7 +63,8 @@ CFLAGS = \
 	-nodefaultlibs \
 	-nostartfiles \
 	-mstrict-align \
-	-march=rv32imf \
+	-march=rv32im_zicsr \
+	-mabi=ilp32 \
 
 LDFLAGS= \
 	-static \
