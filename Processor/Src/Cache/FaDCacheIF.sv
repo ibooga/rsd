@@ -79,6 +79,22 @@ input
     DCacheMuxPortIndexPath  cacheArrayInSel[DCACHE_ARRAY_PORT_NUM];
     DCacheArrayPortIndex    cacheArrayOutSel[DCACHE_MUX_PORT_NUM];
 
+    // Pending search mechanism (for FA search delay simulation)
+    // Per-LSU-port tracking of pending search results during delay
+    logic pendingSearchActive[DCACHE_LSU_PORT_NUM];  // Delay in progress for this LSU port
+
+    // Real hit/miss counters (for monitoring actual cache behavior, independent of delay)
+    DataPath realLoadHitCount;
+    DataPath realLoadMissCount;
+    DataPath realStoreHitCount;
+    DataPath realStoreMissCount;
+
+    // Unique access counters (first access only, excludes replays)
+    DataPath uniqueLoadHitCount;
+    DataPath uniqueLoadMissCount;
+    DataPath uniqueStoreHitCount;
+    DataPath uniqueStoreMissCount;
+
     // MSHR<>Memory
     logic mshrMemReq[MSHR_NUM];
     logic mshrMemGrt[MSHR_NUM];
@@ -193,7 +209,16 @@ input
         dataArrayDoesReadEvictedWay,
         replArrayWE,
         replArrayIndexIn,
-        replArrayDataIn
+        replArrayDataIn,
+        pendingSearchActive,
+        realLoadHitCount,
+        realLoadMissCount,
+        realStoreHitCount,
+        realStoreMissCount,
+        uniqueLoadHitCount,
+        uniqueLoadMissCount,
+        uniqueStoreHitCount,
+        uniqueStoreMissCount
     );
 
 
