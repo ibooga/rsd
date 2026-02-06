@@ -158,6 +158,7 @@ task automatic test_D10_test_second_set();
     logic hit;
     DCacheLinePath data;
     int misses_seen = 0;
+    int hits_seen = 0;
 
     if (DCACHE_INDEX_BIT_WIDTH == 0) begin
         report_skip("D10", "Test second set (only 1 set exists)");
@@ -176,7 +177,7 @@ task automatic test_D10_test_second_set();
     end
 
     // Verify all hit
-    int hits_seen = 0;
+    hits_seen = 0;
     for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
         automatic PhyAddrPath addr = addr_for_set(1, way);
         dcache_read(0, addr, hit, data);

@@ -12,6 +12,13 @@
 // Convenience macros
 // ============================================================================
 
+// Enable everything (must come first so TEST_DCACHE_ALL etc. are defined before checked)
+`ifdef TEST_ALL
+    `define TEST_DCACHE_ALL
+    `define TEST_ICACHE_ALL
+    `define TEST_CONTENTION_ALL
+`endif
+
 // Enable all DCache tests
 `ifdef TEST_DCACHE_ALL
     `define TEST_GROUP_DCACHE_BASIC
@@ -21,6 +28,7 @@
     `define TEST_GROUP_DCACHE_MSHR
     `define TEST_GROUP_DCACHE_STRESS
     `define TEST_GROUP_DCACHE_INTEGRITY
+    `define TEST_GROUP_DCACHE_TIMING
 `endif
 
 // Enable all ICache tests
@@ -31,13 +39,6 @@
 // Enable all contention tests (requires both caches)
 `ifdef TEST_CONTENTION_ALL
     `define TEST_GROUP_CONTENTION
-`endif
-
-// Enable everything
-`ifdef TEST_ALL
-    `define TEST_DCACHE_ALL
-    `define TEST_ICACHE_ALL
-    `define TEST_CONTENTION_ALL
 `endif
 
 // ============================================================================
@@ -64,6 +65,9 @@
     `define HAVE_EXPLICIT_TEST_GROUP
 `endif
 `ifdef TEST_GROUP_DCACHE_INTEGRITY
+    `define HAVE_EXPLICIT_TEST_GROUP
+`endif
+`ifdef TEST_GROUP_DCACHE_TIMING
     `define HAVE_EXPLICIT_TEST_GROUP
 `endif
 `ifdef TEST_GROUP_ICACHE_BASIC
@@ -112,6 +116,7 @@ parameter CYCLE_RAPID = 2;
 // TEST_GROUP_DCACHE_MSHR      - MSHR behavior and capacity (D21-D26)
 // TEST_GROUP_DCACHE_STRESS    - Rapid/sequential access patterns (D35-D40)
 // TEST_GROUP_DCACHE_INTEGRITY - Data pattern verification (D46-D52)
+// TEST_GROUP_DCACHE_TIMING    - Pipeline timing contracts (T1-T12)
 // TEST_GROUP_ICACHE_BASIC     - Basic ICache tests (I1-I4)
 // TEST_GROUP_CONTENTION       - I$/D$ simultaneous access (C1-C5)
 //

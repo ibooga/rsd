@@ -118,6 +118,10 @@ module TestCacheSystem;
         `include "tests/DCacheIntegrityTests.svh"
     `endif
 
+    `ifdef TEST_GROUP_DCACHE_TIMING
+        `include "tests/DCacheTimingTests.svh"
+    `endif
+
     // ICache test groups
     `ifdef TEST_GROUP_ICACHE_BASIC
         `include "tests/ICacheBasicTests.svh"
@@ -169,6 +173,9 @@ module TestCacheSystem;
         `ifdef TEST_GROUP_DCACHE_INTEGRITY
             $display("║    - DCache Data Integrity Tests (D46-D52)                        ║");
         `endif
+        `ifdef TEST_GROUP_DCACHE_TIMING
+            $display("║    - DCache Timing Contract Tests (T1-T12)                        ║");
+        `endif
         `ifdef TEST_GROUP_ICACHE_BASIC
             $display("║    - ICache Basic Tests (I1-I4)                                   ║");
         `endif
@@ -216,6 +223,10 @@ module TestCacheSystem;
 
         `ifdef TEST_GROUP_DCACHE_INTEGRITY
             run_dcache_integrity_tests();
+        `endif
+
+        `ifdef TEST_GROUP_DCACHE_TIMING
+            run_dcache_timing_tests();
         `endif
 
         // ICache test groups

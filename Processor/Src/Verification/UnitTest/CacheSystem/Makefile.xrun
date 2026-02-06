@@ -54,8 +54,10 @@ MODULES = \
 	LoadStoreUnit/LoadStoreUnitIF.sv \
 	Cache/CacheSystemIF.sv \
 	Cache/DCacheIF.sv \
+	Cache/FaDCacheIF.sv \
 	Cache/ICache.sv \
 	Cache/DCache.sv \
+	Cache/FaDCache.sv \
 	Cache/MemoryAccessController.sv \
 	Memory/Memory.sv \
 	Memory/MemoryLatencySimulator.sv \
@@ -74,6 +76,7 @@ RSD_DEFINITION = \
 	+define+RSD_FUNCTIONAL_SIMULATION \
 	+define+RSD_FUNCTIONAL_SIMULATION_CADENCE \
 	+define+RSD_VIVADO_SIMULATION \
+	+define+RSD_USE_FA_DCACHE \
 
 # Common xrun options
 XRUN_COMMON_OPTIONS = \
@@ -107,7 +110,7 @@ TEST_GROUP_DEFINES =
 # ============================================================================
 
 .PHONY: all build run run-all run-dcache run-icache run-contention
-.PHONY: run-basic run-multiway run-writeback run-byteenable run-mshr run-stress run-integrity
+.PHONY: run-basic run-multiway run-writeback run-byteenable run-mshr run-stress run-integrity run-timing
 .PHONY: clean help
 
 # Default: build with default test groups (basic + icache + contention)
@@ -175,6 +178,10 @@ run-integrity: clean
 	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_GROUP_DCACHE_INTEGRITY $(DEPS)
 	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
 
+run-timing: clean
+	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_GROUP_DCACHE_TIMING $(DEPS)
+	$(CADENCE_XRUN_BIN) $(XRUN_SIMULATE_OPTIONS)
+
 # Verbose mode - show detailed per-operation output
 run-verbose: clean
 	$(CADENCE_XRUN_BIN) $(XRUN_ELABORATE_OPTIONS) +define+TEST_ALL +define+TEST_VERBOSE $(DEPS)
@@ -206,7 +213,7 @@ help:
 	@echo "  make -f Makefile.xrun clean     # Clean build artifacts"
 	@echo ""
 	@echo "Test group targets:"
-	@echo "  make -f Makefile.xrun run-all        # All tests (D1-D52, I1-I4, C1-C5)"
+	@echo "  make -f Makefile.xrun run-all        # All tests (D1-D52, T1-T12, I1-I4, C1-C5)"
 	@echo "  make -f Makefile.xrun run-dcache     # All DCache tests"
 	@echo "  make -f Makefile.xrun run-icache     # All ICache tests"
 	@echo "  make -f Makefile.xrun run-contention # All contention tests"
@@ -219,6 +226,7 @@ help:
 	@echo "  make -f Makefile.xrun run-mshr       # MSHR tests (D21-D26)"
 	@echo "  make -f Makefile.xrun run-stress     # Stress tests (D35-D40)"
 	@echo "  make -f Makefile.xrun run-integrity  # Data integrity tests (D46-D52)"
+	@echo "  make -f Makefile.xrun run-timing     # Pipeline timing tests (T1-T12)"
 	@echo ""
 	@echo "Verbosity options:"
 	@echo "  make -f Makefile.xrun run-verbose    # All tests with detailed output"

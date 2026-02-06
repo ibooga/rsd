@@ -196,11 +196,12 @@ endtask
 task automatic test_D25_mshr_completes_in_order();
     logic hit;
     DCacheLinePath data;
+    int all_hit;
+    automatic PhyAddrPath addrs[3];
 
     // This test verifies that MSHR doesn't corrupt data between requests
     // by issuing multiple misses and verifying each gets correct data
 
-    automatic PhyAddrPath addrs[3];
     addrs[0] = 32'h00009000;
     addrs[1] = 32'h00009100;
     addrs[2] = 32'h00009200;
@@ -221,7 +222,7 @@ task automatic test_D25_mshr_completes_in_order();
     wait_for_fill(CYCLE_MISS * 3);
 
     // Verify each address hits (data integrity checked by memory pattern)
-    int all_hit = 1;
+    all_hit = 1;
     for (int i = 0; i < 3; i++) begin
         dcache_read(0, addrs[i], hit, data);
         if (!hit) all_hit = 0;
