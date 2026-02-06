@@ -103,7 +103,7 @@ localparam CONF_DCACHE_WAY_NUM = 8;
 
 // The number of index bits
 // DEFAULT
-// localparam CONF_DCACHE_INDEX_BIT_WIDTH = 9 - $clog2(CONF_DCACHE_WAY_NUM);
+//localparam CONF_DCACHE_INDEX_BIT_WIDTH = 9 - $clog2(CONF_DCACHE_WAY_NUM);
 // WIDE&SHALLOW
 localparam CONF_DCACHE_INDEX_BIT_WIDTH = 1;   // 2^1 = 2 sets
 
