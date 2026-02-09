@@ -38,7 +38,7 @@ import ActiveListIndexTypes::*;
 
 // Configurable delay for FA search simulation
 // 0 = no delay (original behavior), N = N extra cycles before hit/miss visible
-localparam FADCACHE_SEARCH_DELAY_CYCLES = 1;
+localparam FADCACHE_SEARCH_DELAY_CYCLES = 10;
 
 // Merge stored data and fetched line.
 function automatic void FaMergeStoreDataToLine(
@@ -852,8 +852,9 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                     muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
                     muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
                 end
-                else if (pendingDelayActive[r] && usePendingResult[r]) begin
-                    // BLOCKING: matching replay arrived but delay not done yet.
+                else if (pendingResultValid[r] && currentReqValid[r]) begin
+                    // BLOCK ALL: any load while pending slot is occupied.
+                    // Covers matching replays during countdown AND non-matching loads.
                     // Force replay via mshrConflict=TRUE.
                     muxTagOut[r].tagHit = FALSE;
                     muxTagOut[r].mshrConflict = TRUE;
@@ -874,11 +875,8 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                     muxTagOut[r].mshrReadData = '0;
                 end
                 else begin
-                    // Normal path — covers:
-                    // - Non-matching requests while pending slot is occupied
-                    // - Store port requests
-                    // - No active request on this port
-                    // These pass through with the real tag comparison result.
+                    // Normal path — no pending slot, or no active request on this port.
+                    // Covers store ports and idle cycles.
                     muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
                     muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
                     muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
@@ -1386,43 +1384,6 @@ module FaDCache(
     );
 
 `ifndef RSD_SYNTHESIS
-    // Debug: monitor stall mechanism (top-level signals only)
-    logic [31:0] dbgQuietCycles;  // Count cycles with no dcReadReq activity
-    always_ff @(posedge port.clk) begin
-        if (port.rst) begin
-            dbgQuietCycles <= '0;
-        end
-        else if (FADCACHE_SEARCH_DELAY_CYCLES > 0) begin
-            // Track quiet cycles to detect deadlock
-            if (lsu.dcReadReq[0] || hit[0] || missReq[0])
-                dbgQuietCycles <= '0;
-            else
-                dbgQuietCycles <= dbgQuietCycles + 1;
-
-            // === Cycle-by-cycle trace near deadlock (quiet > 500 cycles) ===
-            if (dbgQuietCycles > 500) begin
-                $display("[FaDC %0t] QUIET=%0d stall=%b searchAct=%b anyBusy=%b dcReadReqReg=%b grtReg=%b",
-                         $time, dbgQuietCycles, ctrl.backEnd.stall,
-                         port.pendingSearchActive[0], anySearchBusy,
-                         dcReadReqReg[0], lsuCacheGrtReg[0]);
-                for (int m = 0; m < MSHR_NUM; m++) begin
-                    $display("[FaDC %0t]   MSHR[%0d] valid=%b addr=%h phase=%0d invalidDirect=%b",
-                             $time, m, port.mshrValid[m], port.mshrAddr[m], port.mshrPhase[m],
-                             lsu.makeMSHRCanBeInvalidDirect[m]);
-                end
-            end
-
-            // Periodic MSHR state (low frequency)
-            if ($time % 8000 == 0) begin
-                for (int m = 0; m < MSHR_NUM; m++) begin
-                    if (port.mshrValid[m])
-                        $display("[FaDC %0t] MSHR[%0d] addr=%h phase=%0d",
-                                 $time, m, port.mshrAddr[m], port.mshrPhase[m]);
-                end
-            end
-        end
-    end
-
     // Monitor cache FA mode changes from CSR
     logic prevFA_Mode;
     always_ff @(posedge port.clk) begin
@@ -1785,17 +1746,6 @@ module FaDCache(
     end
 `endif
 
-    // Drive dcFaSearchBusy: replay-based approach does NOT stall the backend.
-    // The delay is implemented purely by returning mshrConflict=TRUE to force
-    // replays, then delivering the cached result when the replay arrives.
-    logic anySearchBusy;
-    always_comb begin
-        anySearchBusy = FALSE;
-        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
-            if (port.pendingSearchActive[i]) anySearchBusy = TRUE;
-        end
-    end
-    assign ctrl.dcFaSearchBusy = FALSE;  // No Controller stall for replay approach
 
 endmodule : FaDCache
 
