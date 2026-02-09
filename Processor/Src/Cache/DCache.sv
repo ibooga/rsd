@@ -1292,6 +1292,9 @@ module DCache(
         port.flushComplete = cacheSystem.flushComplete;
     end
 
+    // Standard DCache never asserts FA search busy
+    assign ctrl.dcFaSearchBusy = FALSE;
+
 endmodule : DCache
 
 

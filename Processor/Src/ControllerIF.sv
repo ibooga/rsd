@@ -60,6 +60,7 @@ input
     logic rnStageSendBubbleLower;
     logic cmStageFlushUpper;
     logic isStageStallUpper;
+    logic dcFaSearchBusy;
 
     //
     // --- Special signals
@@ -78,6 +79,7 @@ input
         ifStageSendBubbleLower,
         npStageSendBubbleLowerForInterrupt,
         isStageStallUpper,
+        dcFaSearchBusy,
         ifStageEmpty,
         pdStageEmpty,
         idStageEmpty,
@@ -266,7 +268,9 @@ input
 
     modport DCache(
     input
-        backEnd
+        backEnd,
+    output
+        dcFaSearchBusy
     );
 
     modport LoadStoreUnit(

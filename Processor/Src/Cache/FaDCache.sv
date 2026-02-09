@@ -38,7 +38,7 @@ import ActiveListIndexTypes::*;
 
 // Configurable delay for FA search simulation
 // 0 = no delay (original behavior), N = N extra cycles before hit/miss visible
-localparam FADCACHE_SEARCH_DELAY_CYCLES = 0;
+localparam FADCACHE_SEARCH_DELAY_CYCLES = 1;
 
 // Merge stored data and fetched line.
 function automatic void FaMergeStoreDataToLine(
@@ -421,6 +421,11 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
     logic           repIsHit[DCACHE_ARRAY_PORT_NUM];
     DCacheWayPath   repHitWay[DCACHE_ARRAY_PORT_NUM];
 
+    // Raw tag hit: tag match WITHOUT mshrConflict gating.
+    // Used by pending result to separate FA search result from MSHR state.
+    logic           rawTagHit[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath   rawHitWay[DCACHE_ARRAY_PORT_NUM];
+
     // *** Hack for Synplify...
     // Signals in an interface are set to temporally signals for avoiding
     // errors outputted by Synplify.
@@ -433,23 +438,22 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
     // 置き換え情報のインデクスが被ってるかどうか
     logic isReplSameIndex[DCACHE_ARRAY_PORT_NUM];
 
-    // --- Pending Result Cache for Delay Mechanism ---
-    // Caches the tag comparison result on first access so replays use the same result.
-    // This ensures the delay doesn't change the cache's hit/miss behavior.
-    // State per LSU port (loads + stores)
+    // --- Pending Delay Tracking for FA Search Simulation ---
+    // Tracks which LSU ports have an in-flight FA search delay.
+    // On first access: block (force replay), start delay counter.
+    // On replay after delay: pass through FRESH tag array result (no caching).
     logic pendingResultValid[DCACHE_LSU_PORT_NUM];
     DCacheTagPath pendingResultTag[DCACHE_LSU_PORT_NUM];
     DCacheIndexPath pendingResultIndex[DCACHE_LSU_PORT_NUM];
-    logic pendingResultHit[DCACHE_LSU_PORT_NUM];
-    DCacheWayPath pendingResultHitWay[DCACHE_LSU_PORT_NUM];
-    logic pendingResultMshrConflict[DCACHE_LSU_PORT_NUM];
-    logic pendingResultMshrReadHit[DCACHE_LSU_PORT_NUM];
-    logic pendingResultMshrAddrHit[DCACHE_LSU_PORT_NUM];
-    MSHR_IndexPath pendingResultMshrID[DCACHE_LSU_PORT_NUM];
-    DCacheLinePath pendingResultMshrData[DCACHE_LSU_PORT_NUM];
 
     // Delay counter per LSU port
     logic [5:0] pendingDelayCounter[DCACHE_LSU_PORT_NUM];  // Supports up to 63 cycle delay
+
+    // Stale timeout counter: counts cycles since delay completed without delivery.
+    // If the originating instruction was flushed, its replay never returns.
+    // After STALE_TIMEOUT cycles, clear the slot so new loads can capture.
+    localparam STALE_TIMEOUT = 32;
+    logic [5:0] pendingStaleCounter[DCACHE_LSU_PORT_NUM];
 
     // Combinational signals for replay detection
     logic usePendingResult[DCACHE_LSU_PORT_NUM];
@@ -515,55 +519,52 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
             if (port.rst) begin
                 pendingResultValid[r] <= FALSE;
                 pendingDelayCounter[r] <= '0;
+                pendingStaleCounter[r] <= '0;
                 pendingResultTag[r] <= '0;
                 pendingResultIndex[r] <= '0;
-                pendingResultHit[r] <= FALSE;
-                pendingResultHitWay[r] <= '0;
-                pendingResultMshrConflict[r] <= FALSE;
-                pendingResultMshrReadHit[r] <= FALSE;
-                pendingResultMshrAddrHit[r] <= FALSE;
-                pendingResultMshrID[r] <= '0;
-                pendingResultMshrData[r] <= '0;
             end
             else if (FADCACHE_SEARCH_DELAY_CYCLES == 0) begin
                 // No delay mode - no pending results needed
                 pendingResultValid[r] <= FALSE;
             end
             else begin
-                if (currentReqValid[r] && !pendingResultValid[r]) begin
-                    // FIRST ACCESS: Capture result and start delay
-                    // Find which array port is serving this LSU port
+                // REPLAY-BASED approach: no backend stall.
+                // On first access: block (force replay via mshrConflict), record address, start counter.
+                // On replay after counter reaches 0: pass through FRESH tag array result.
+                //
+                // Priority 1: Delivery — matching replay arrived + delay done, clear slot
+                if (pendingResultValid[r] && pendingDelayCounter[r] == 0 &&
+                    usePendingResult[r] && currentReqValid[r]) begin
+                    pendingResultValid[r] <= FALSE;
+                    pendingStaleCounter[r] <= '0;
+                end
+                // Priority 2: Stale timeout — originating instruction was flushed,
+                // replay will never return. Clear the slot so new loads can capture.
+                else if (pendingResultValid[r] && pendingDelayCounter[r] == 0 &&
+                         pendingStaleCounter[r] >= STALE_TIMEOUT) begin
+                    pendingResultValid[r] <= FALSE;
+                    pendingStaleCounter[r] <= '0;
+                end
+                // Priority 3: New capture (slot empty, read port only)
+                else if (currentReqValid[r] && !pendingResultValid[r] &&
+                         r < DCACHE_LSU_READ_PORT_NUM) begin
                     for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                         if (portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
                             pendingResultValid[r] <= TRUE;
                             pendingResultTag[r] <= muxInReg[p].tagDataIn;
                             pendingResultIndex[r] <= muxInReg[p].indexIn;
-                            pendingResultHit[r] <= repIsHit[p];
-                            pendingResultHitWay[r] <= repHitWay[p];
-                            pendingResultMshrConflict[r] <= mshrConflict[p];
-                            pendingResultMshrReadHit[r] <= mshrReadHit[p];
-                            pendingResultMshrAddrHit[r] <= mshrAddrHit[p];
-                            pendingResultMshrID[r] <= mshrAddrHitMSHRID[p];
-                            pendingResultMshrData[r] <= mshrReadData[p];
                             pendingDelayCounter[r] <= FADCACHE_SEARCH_DELAY_CYCLES;
                         end
                     end
+                    pendingStaleCounter[r] <= '0;
                 end
-                else if (pendingResultValid[r]) begin
-                    if (pendingDelayCounter[r] > 0) begin
-                        // Delay counting down
-                        pendingDelayCounter[r] <= pendingDelayCounter[r] - 1;
-                    end
-                    else if (usePendingResult[r]) begin
-                        // Delay complete AND replay arrived - clear entry
-                        pendingResultValid[r] <= FALSE;
-                    end
-                    // NOTE: When a different address arrives while a pending result exists,
-                    // we do NOT overwrite the pending result. The new instruction will
-                    // get tagHit=FALSE (from muxTagOut logic) and replay until the
-                    // pending result slot is freed by the original instruction.
-                    // This prevents the deadlock where two instructions keep overwriting
-                    // each other's pending results indefinitely.
+                // Priority 4: Counter decrement during delay
+                else if (pendingResultValid[r] && pendingDelayCounter[r] > 0) begin
+                    pendingDelayCounter[r] <= pendingDelayCounter[r] - 1;
+                end
+                // Priority 5: Stale counter increment (delay done, waiting for replay)
+                else if (pendingResultValid[r] && pendingDelayCounter[r] == 0) begin
+                    pendingStaleCounter[r] <= pendingStaleCounter[r] + 1;
                 end
             end
         end
@@ -760,6 +761,19 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                 end
             end
 
+            // Raw tag hit: same comparison but WITHOUT mshrConflict gating.
+            // Used by pending result cache to separate FA search result from
+            // dynamic MSHR state. MSHR state is recomputed live at delivery.
+            rawHitWay[p] = '0;
+            rawTagHit[p] = FALSE;
+            for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                if ((tagArrayDataOutTmp[way][p] == muxInReg[p].tagDataIn) &&
+                    tagArrayValidOutTmp[way][p]) begin
+                    rawHitWay[p] = way;
+                    rawTagHit[p] = TRUE;
+                end
+            end
+
         end
 
         // --- Replay detection logic (per LSU port) ---
@@ -789,8 +803,9 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
             pendingDelayActive[r] = pendingResultValid[r] && (pendingDelayCounter[r] > 0);
             pendingDelayComplete[r] = pendingResultValid[r] && (pendingDelayCounter[r] == 0);
 
-            // Export pending search active signal
-            port.pendingSearchActive[r] = pendingDelayActive[r];
+            // Export pending search active signal (observability only, no stall).
+            port.pendingSearchActive[r] = pendingDelayActive[r] ||
+                (pendingResultValid[r] && pendingDelayCounter[r] == 0);
         end
 
         // Export real hit/miss counters
@@ -805,6 +820,8 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
         port.uniqueStoreHitCount = uniqueStoreHitCount;
         port.uniqueStoreMissCount = uniqueStoreMissCount;
 
+        // (Live MSHR recomputation removed — delivery uses fresh tag array results)
+
         // Tag array outputs with pending result support
         for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
             // Default: read from tag array
@@ -814,7 +831,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
             end
 
             if (r < DCACHE_LSU_PORT_NUM) begin
-                // LSU port - may have pending result
+                // LSU port - may have pending result (REPLAY-BASED approach)
                 if (FADCACHE_SEARCH_DELAY_CYCLES == 0) begin
                     // No delay - original behavior
                     muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
@@ -825,29 +842,43 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                     muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
                 end
                 else if (usePendingResult[r] && pendingDelayComplete[r]) begin
-                    // REPLAY + DELAY COMPLETE: Deliver cached result
-                    muxTagOut[r].tagHit = pendingResultHit[r];
-                    muxTagOut[r].mshrConflict = pendingResultMshrConflict[r];
-                    muxTagOut[r].mshrReadHit = pendingResultMshrReadHit[r];
-                    muxTagOut[r].mshrAddrHit = pendingResultMshrAddrHit[r];
-                    muxTagOut[r].mshrAddrHitMSHRID = pendingResultMshrID[r];
-                    muxTagOut[r].mshrReadData = pendingResultMshrData[r];
+                    // DELIVERY: Replay arrived with matching address AND delay complete.
+                    // Use rawTagHit (not gated by mshrConflict) for tagHit, but keep
+                    // all other signals from the real tag comparison.
+                    muxTagOut[r].tagHit = rawTagHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrAddrHit = mshrAddrHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
                 end
-                else if (currentReqValid[r]) begin
-                    // Request in progress but delay not complete
-                    // Either first access (delay starting) or replay during delay
-                    // Set tagHit = FALSE to force replay
-                    // Set mshrConflict = TRUE to block MSHR allocation during delay
+                else if (pendingDelayActive[r] && usePendingResult[r]) begin
+                    // BLOCKING: matching replay arrived but delay not done yet.
+                    // Force replay via mshrConflict=TRUE.
                     muxTagOut[r].tagHit = FALSE;
-                    muxTagOut[r].mshrConflict = TRUE;  // Block MSHR allocation during delay
+                    muxTagOut[r].mshrConflict = TRUE;
+                    muxTagOut[r].mshrReadHit = FALSE;
+                    muxTagOut[r].mshrAddrHit = FALSE;
+                    muxTagOut[r].mshrAddrHitMSHRID = '0;
+                    muxTagOut[r].mshrReadData = '0;
+                end
+                else if (r < DCACHE_LSU_READ_PORT_NUM && currentReqValid[r] &&
+                         !pendingResultValid[r]) begin
+                    // FIRST ACCESS: no pending slot — block and capture.
+                    // Force replay via mshrConflict=TRUE.
+                    muxTagOut[r].tagHit = FALSE;
+                    muxTagOut[r].mshrConflict = TRUE;
                     muxTagOut[r].mshrReadHit = FALSE;
                     muxTagOut[r].mshrAddrHit = FALSE;
                     muxTagOut[r].mshrAddrHitMSHRID = '0;
                     muxTagOut[r].mshrReadData = '0;
                 end
                 else begin
-                    // No request on this port - use original values
-                    // (Don't block other operations with fake mshrConflict)
+                    // Normal path — covers:
+                    // - Non-matching requests while pending slot is occupied
+                    // - Store port requests
+                    // - No active request on this port
+                    // These pass through with the real tag comparison result.
                     muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
                     muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
                     muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
@@ -883,6 +914,16 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
             port.dataArrayWE[p] =
                 muxInReg[p].dataWE || (muxInReg[p].dataWE_OnTagHit && repIsHit[p]);
             port.dataArrayIndexIn[p]   = muxInReg[p].indexIn;
+        end
+
+        // Override data array read way during delivery with rawHitWay.
+        // repHitWay is gated by mshrConflict (always 0 when any MSHR is active
+        // in FA cache), but rawHitWay gives the correct way from tag comparison.
+        for (int r = 0; r < DCACHE_LSU_READ_PORT_NUM; r++) begin
+            if (usePendingResult[r] && pendingDelayComplete[r] &&
+                rawTagHit[portOutRegTagStg[r]]) begin
+                port.dataArrayReadWay[ portOutRegTagStg[r] ] = rawHitWay[portOutRegTagStg[r]];
+            end
         end
 
         // 置き換え情報の更新
@@ -942,6 +983,31 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
             port.mshrCacheMuxDataOut[r] = muxDataOut[r + DCACHE_LSU_PORT_NUM];
         end
     end
+
+`ifndef RSD_SYNTHESIS
+    // Debug: state machine cycle-by-cycle trace (inside multiplexer)
+    logic [31:0] dbgMuxQuietCycles;
+    always_ff @(posedge port.clk) begin
+        if (port.rst) begin
+            dbgMuxQuietCycles <= '0;
+        end
+        else if (FADCACHE_SEARCH_DELAY_CYCLES > 0) begin
+            // Count quiet cycles (no active delay, no delivery)
+            if (pendingDelayActive[0] || pendingDelayComplete[0] || currentReqValid[0])
+                dbgMuxQuietCycles <= '0;
+            else
+                dbgMuxQuietCycles <= dbgMuxQuietCycles + 1;
+
+            // MUX trace disabled for normal operation — enable for debugging:
+            // if (pendingDelayActive[0] || pendingDelayComplete[0] ||
+            //     currentReqValid[0]) begin
+            //     $display("[MUX %0t] pValid=%b pCntr=%0d curReqV=%b usePend=%b",
+            //              $time, pendingResultValid[0], pendingDelayCounter[0],
+            //              currentReqValid[0], usePendingResult[0]);
+            // end
+        end
+    end
+`endif
 
 endmodule : FaDCacheArrayPortMultiplexer
 
@@ -1289,13 +1355,21 @@ module FaDCache(
             dcWriteReqReg <= '0;
         end
         else begin
-            lsuCacheGrtReg <= port.lsuCacheGrt;
-
+            // Registers always update — no freeze.
+            // With the replay approach, the pending slot tracks addresses
+            // independently; freezing registers caused deadlock when
+            // a pending instruction was flushed (slot never cleared,
+            // registers locked forever).
             for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
                 dcReadReqReg[i] <= lsu.dcReadReq[i];
                 dcReadAddrRegTagStg[i] <= lsu.dcReadAddr[i];
                 dcReadUncachableReg[i] <= lsu.dcReadUncachable[i];
                 dcReadActiveListPtrReg[i] <= lsu.dcReadActiveListPtr[i];
+                lsuCacheGrtReg[i] <= port.lsuCacheGrt[i];
+            end
+            // Store and MSHR grant ports update normally
+            for (int i = DCACHE_LSU_READ_PORT_NUM; i < DCACHE_LSU_PORT_NUM; i++) begin
+                lsuCacheGrtReg[i] <= port.lsuCacheGrt[i];
             end
 
             dcReadAddrRegDataStg <= dcReadAddrRegTagStg;
@@ -1312,6 +1386,43 @@ module FaDCache(
     );
 
 `ifndef RSD_SYNTHESIS
+    // Debug: monitor stall mechanism (top-level signals only)
+    logic [31:0] dbgQuietCycles;  // Count cycles with no dcReadReq activity
+    always_ff @(posedge port.clk) begin
+        if (port.rst) begin
+            dbgQuietCycles <= '0;
+        end
+        else if (FADCACHE_SEARCH_DELAY_CYCLES > 0) begin
+            // Track quiet cycles to detect deadlock
+            if (lsu.dcReadReq[0] || hit[0] || missReq[0])
+                dbgQuietCycles <= '0;
+            else
+                dbgQuietCycles <= dbgQuietCycles + 1;
+
+            // === Cycle-by-cycle trace near deadlock (quiet > 500 cycles) ===
+            if (dbgQuietCycles > 500) begin
+                $display("[FaDC %0t] QUIET=%0d stall=%b searchAct=%b anyBusy=%b dcReadReqReg=%b grtReg=%b",
+                         $time, dbgQuietCycles, ctrl.backEnd.stall,
+                         port.pendingSearchActive[0], anySearchBusy,
+                         dcReadReqReg[0], lsuCacheGrtReg[0]);
+                for (int m = 0; m < MSHR_NUM; m++) begin
+                    $display("[FaDC %0t]   MSHR[%0d] valid=%b addr=%h phase=%0d invalidDirect=%b",
+                             $time, m, port.mshrValid[m], port.mshrAddr[m], port.mshrPhase[m],
+                             lsu.makeMSHRCanBeInvalidDirect[m]);
+                end
+            end
+
+            // Periodic MSHR state (low frequency)
+            if ($time % 8000 == 0) begin
+                for (int m = 0; m < MSHR_NUM; m++) begin
+                    if (port.mshrValid[m])
+                        $display("[FaDC %0t] MSHR[%0d] addr=%h phase=%0d",
+                                 $time, m, port.mshrAddr[m], port.mshrPhase[m]);
+                end
+            end
+        end
+    end
+
     // Monitor cache FA mode changes from CSR
     logic prevFA_Mode;
     always_ff @(posedge port.clk) begin
@@ -1434,11 +1545,10 @@ module FaDCache(
     always_comb begin
 
         // Read requests from a memory execution stage.
-        // NOTE: During pending delay, muxTagOut sets mshrConflict=TRUE to block MSHR allocation
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
             missReq[i] =
                 !hit[i] &&
-                !port.lsuMuxTagOut[i].mshrConflict &&  // Blocks during pending delay
+                !port.lsuMuxTagOut[i].mshrConflict &&
                 dcReadReqReg[i] &&
                 lsuCacheGrtReg[i];
             missAddr[i] = dcReadAddrRegTagStg[i];
@@ -1447,7 +1557,6 @@ module FaDCache(
         end
 
         // Write requests from a store queue committer.
-        // NOTE: During pending delay, muxTagOut sets mshrConflict=TRUE to block MSHR allocation
         for (int i = DCACHE_LSU_WRITE_PORT_BEGIN; i < DCACHE_LSU_WRITE_PORT_NUM + DCACHE_LSU_READ_PORT_NUM; i++) begin
             assert(DCACHE_LSU_WRITE_PORT_NUM == 1);
             missReq[i] = !hit[i] && !port.lsuMuxTagOut[i].mshrConflict &&
@@ -1558,8 +1667,8 @@ module FaDCache(
         port.lsuCacheGrtReg = lsuCacheGrtReg;
 
         // Output control signals
-        // Busy when there's an MSHR conflict (including fake conflict during pending delay)
-        // Note: muxTagOut sets mshrConflict=TRUE during pending delay to force replays
+        // Busy when there's an MSHR conflict (real, not from pending delay).
+        // FA search delay uses backend stall, not replay.
         for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
             lsu.dcReadBusy[i] = mshrConflict[i];
         end
@@ -1675,6 +1784,18 @@ module FaDCache(
         $display("");
     end
 `endif
+
+    // Drive dcFaSearchBusy: replay-based approach does NOT stall the backend.
+    // The delay is implemented purely by returning mshrConflict=TRUE to force
+    // replays, then delivering the cached result when the replay arrives.
+    logic anySearchBusy;
+    always_comb begin
+        anySearchBusy = FALSE;
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            if (port.pendingSearchActive[i]) anySearchBusy = TRUE;
+        end
+    end
+    assign ctrl.dcFaSearchBusy = FALSE;  // No Controller stall for replay approach
 
 endmodule : FaDCache
 

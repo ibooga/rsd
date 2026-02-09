@@ -152,7 +152,14 @@ module Controller(
             //
             // A request from lower stages has a higher priority.
             //
-            if (port.isStageStallUpper) begin
+            if (port.dcFaSearchBusy) begin
+                // FA DCache search in progress — stall entire backend
+                scStage = { TRUE, FALSE };
+                isStage = { TRUE, FALSE };
+                backEnd = { TRUE, FALSE };
+                cmStage = { FALSE, FALSE };
+            end
+            else if (port.isStageStallUpper) begin
                 // Stall scheduler
                 scStage = { TRUE, FALSE };
                 isStage = { TRUE, FALSE };
