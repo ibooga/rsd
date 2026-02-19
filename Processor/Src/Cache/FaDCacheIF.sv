@@ -162,6 +162,7 @@ input
         lsuCacheReq,
         mshrCacheReq,
         dcFlushing,
+        pendingSearchActive,
     output
         lsuCacheGrt,
         mshrCacheGrt,
