@@ -17,18 +17,18 @@
 //
 
 // Simple Dual Port RAM ( 1-read / 1-write )
-module BlockDualPortRAM #( 
-    parameter ENTRY_NUM = 128, 
+module BlockDualPortRAM #(
+    parameter ENTRY_NUM = 128,
     parameter ENTRY_BIT_SIZE = 64
-)( 
+)(
     input logic clk,
     input logic we,
-    input logic [$clog2(ENTRY_NUM)-1: 0] wa,
+    input logic [(ENTRY_NUM <= 1 ? 1 : $clog2(ENTRY_NUM))-1: 0] wa,
     input logic [ENTRY_BIT_SIZE-1: 0] wv,
-    input logic [$clog2(ENTRY_NUM)-1: 0] ra,
+    input logic [(ENTRY_NUM <= 1 ? 1 : $clog2(ENTRY_NUM))-1: 0] ra,
     output logic [ENTRY_BIT_SIZE-1: 0] rv
 );
-    localparam INDEX_BIT_SIZE = $clog2(ENTRY_NUM);
+    localparam INDEX_BIT_SIZE = (ENTRY_NUM <= 1) ? 1 : $clog2(ENTRY_NUM);
     typedef logic [INDEX_BIT_SIZE-1: 0] Address;
     typedef logic [ENTRY_BIT_SIZE-1: 0] Value;
     
@@ -63,18 +63,18 @@ endmodule : BlockDualPortRAM
 
 
 // True Dual Port RAM ( 2-read/write )
-module BlockTrueDualPortRAM #( 
-    parameter ENTRY_NUM = 16, 
+module BlockTrueDualPortRAM #(
+    parameter ENTRY_NUM = 16,
     parameter ENTRY_BIT_SIZE = 1,
     parameter PORT_NUM  = 2 // Do NOT change this parameter to synthesize True Dual Port RAM
-)( 
+)(
     input logic clk,
     input logic we[PORT_NUM],
-    input logic [$clog2(ENTRY_NUM)-1: 0] rwa[PORT_NUM],
+    input logic [(ENTRY_NUM <= 1 ? 1 : $clog2(ENTRY_NUM))-1: 0] rwa[PORT_NUM],
     input logic [ENTRY_BIT_SIZE-1: 0] wv[PORT_NUM],
     output logic [ENTRY_BIT_SIZE-1: 0] rv[PORT_NUM]
 );
-    localparam INDEX_BIT_SIZE = $clog2(ENTRY_NUM);
+    localparam INDEX_BIT_SIZE = (ENTRY_NUM <= 1) ? 1 : $clog2(ENTRY_NUM);
     typedef logic [INDEX_BIT_SIZE-1: 0] Address;
     typedef logic [ENTRY_BIT_SIZE-1: 0] Value;
 

@@ -24,7 +24,9 @@ package CacheSystemTypes;
 
     // Index bits
     localparam DCACHE_INDEX_NUM = 1 << DCACHE_INDEX_BIT_WIDTH;
-    typedef logic [DCACHE_INDEX_BIT_WIDTH-1:0] DCacheIndexPath;
+    // Minimum 1-bit to avoid 0-width type when INDEX_BIT_WIDTH = 0
+    localparam DCACHE_INDEX_PATH_WIDTH = (DCACHE_INDEX_BIT_WIDTH > 0) ? DCACHE_INDEX_BIT_WIDTH : 1;
+    typedef logic [DCACHE_INDEX_PATH_WIDTH-1:0] DCacheIndexPath;
 
     // The number of the ports of tag/data array.
     localparam DCACHE_ARRAY_PORT_NUM = 2;    // This parameter must be fixed to 2 because block ram has 2 ports.
@@ -64,7 +66,9 @@ package CacheSystemTypes;
     // Subset of index for MSHR identifier in ReplayQueue
     // This value MUST be less than or equal to DCACHE_INDEX_BIT_WIDTH.
     localparam DCACHE_INDEX_SUBSET_BIT_WIDTH = DCACHE_INDEX_BIT_WIDTH;
-    typedef logic [DCACHE_INDEX_SUBSET_BIT_WIDTH-1:0] DCacheIndexSubsetPath;
+    // Minimum 1-bit to avoid 0-width type when INDEX_BIT_WIDTH = 0
+    localparam DCACHE_INDEX_SUBSET_PATH_WIDTH = (DCACHE_INDEX_SUBSET_BIT_WIDTH > 0) ? DCACHE_INDEX_SUBSET_BIT_WIDTH : 1;
+    typedef logic [DCACHE_INDEX_SUBSET_PATH_WIDTH-1:0] DCacheIndexSubsetPath;
 
     // Memory Access Serial
     // 同時にoutstanding可能なリードトランザクションの最大数を決める

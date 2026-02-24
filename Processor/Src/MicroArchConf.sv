@@ -105,7 +105,7 @@ localparam CONF_DCACHE_WAY_NUM = 8;
 // DEFAULT
 //localparam CONF_DCACHE_INDEX_BIT_WIDTH = 9 - $clog2(CONF_DCACHE_WAY_NUM);
 // WIDE&SHALLOW
-localparam CONF_DCACHE_INDEX_BIT_WIDTH = 1;   // 2^1 = 2 sets
+localparam CONF_DCACHE_INDEX_BIT_WIDTH = 0;   // 2^0 = 1 set (true fully-associative)
 
 // Line size. This parameter must be a power of two.
 localparam CONF_DCACHE_LINE_BYTE_NUM = 8;     

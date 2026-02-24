@@ -178,6 +178,7 @@ input
         rstStart,
         mshrCacheMuxIn,
         lsuMuxIn,
+        lsuCacheReq,
         tagArrayDataOut,
         tagArrayValidOut,
         dataArrayDataOut,

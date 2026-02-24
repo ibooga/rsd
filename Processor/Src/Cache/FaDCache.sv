@@ -38,7 +38,8 @@ import ActiveListIndexTypes::*;
 
 // Configurable delay for FA search simulation
 // 0 = no delay (original behavior), N = N extra cycles before hit/miss visible
-localparam FADCACHE_SEARCH_DELAY_CYCLES = 10;
+// Sequential search delay: one cycle per row (set) to search all tags
+localparam FADCACHE_SEARCH_DELAY_CYCLES = DCACHE_INDEX_NUM;
 
 // Merge stored data and fetched line.
 function automatic void FaMergeStoreDataToLine(
@@ -70,9 +71,14 @@ function automatic DCacheLineAddr FaToLinePartFromFullAddr(input PhyAddrPath add
 endfunction
 
 // To a line index from a full address.
+/* verilator lint_off SELRANGE */
 function automatic DCacheIndexPath FaToIndexPartFromFullAddr(input PhyAddrPath addr);
-    return addr[PHY_ADDR_WIDTH-DCACHE_TAG_BIT_WIDTH-1 : DCACHE_LINE_BYTE_NUM_BIT_WIDTH];
+    if (DCACHE_INDEX_BIT_WIDTH == 0)
+        return '0;  // Single set: index is always 0
+    else
+        return addr[PHY_ADDR_WIDTH-DCACHE_TAG_BIT_WIDTH-1 : DCACHE_LINE_BYTE_NUM_BIT_WIDTH];
 endfunction
+/* verilator lint_on SELRANGE */
 
 // To a line tag from a full address.
 function automatic DCacheTagPath FaToTagPartFromFullAddr(input PhyAddrPath addr);
@@ -81,17 +87,21 @@ endfunction
 
 // Build a full address from index and tag parts.
 function automatic PhyAddrPath FaBuildFullAddr(input DCacheIndexPath index, input DCacheTagPath tag);
-    return {
-        tag,
-        index,
-        { DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0} }
-    };
+    if (DCACHE_INDEX_BIT_WIDTH == 0)
+        return {tag, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}};
+    else
+        return {tag, index, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}};
 endfunction
 
 // To a part of a line index from a full address.
+/* verilator lint_off SELRANGE */
 function automatic DCacheIndexSubsetPath FaToIndexSubsetPartFromFullAddr(input PhyAddrPath addr);
-    return addr[DCACHE_LINE_BYTE_NUM_BIT_WIDTH+DCACHE_INDEX_SUBSET_BIT_WIDTH-1 : DCACHE_LINE_BYTE_NUM_BIT_WIDTH];
+    if (DCACHE_INDEX_SUBSET_BIT_WIDTH == 0)
+        return '0;  // Single set: subset index is always 0
+    else
+        return addr[DCACHE_LINE_BYTE_NUM_BIT_WIDTH+DCACHE_INDEX_SUBSET_BIT_WIDTH-1 : DCACHE_LINE_BYTE_NUM_BIT_WIDTH];
 endfunction
+/* verilator lint_on SELRANGE */
 
 // 0-cleared MSHR entry.
 function automatic MissStatusHandlingRegister FaClearedMSHR();
@@ -440,13 +450,22 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
     // 置き換え情報のインデクスが被ってるかどうか
     logic isReplSameIndex[DCACHE_ARRAY_PORT_NUM];
 
-    // --- Per-Port Busy Counter for FA Search Delay ---
-    // After serving a request, port is busy for N cycles (cooldown).
-    // counter == 0 AND request → SERVE (real tag result), counter ← N
-    // counter > 0              → BLOCK (mshrConflict=TRUE), decrement
+    // --- Per-Port Sequential Search State Machine ---
+    // Models a sequential tag comparator that takes N cycles per lookup.
+    // IDLE → SEARCHING (N cycles) → READY (serve one request) → SEARCHING ...
+    typedef enum logic [1:0] {
+        SEARCH_IDLE,       // No search in progress
+        SEARCH_COUNTING,   // Search in progress, counter > 0
+        SEARCH_READY       // Search complete, waiting to deliver result
+    } SearchState;
+
+    SearchState searchState[DCACHE_LSU_PORT_NUM];
     logic [5:0] busyCounter[DCACHE_LSU_PORT_NUM];
-    logic portBusy[DCACHE_LSU_PORT_NUM];  // Derived: busyCounter > 0
-    logic currentReqValid[DCACHE_LSU_PORT_NUM];
+    logic [5:0] staleCounter[DCACHE_LSU_PORT_NUM];  // Timeout for flushed instructions
+    localparam STALE_TIMEOUT = 32;
+
+    logic currentReqValid[DCACHE_LSU_PORT_NUM];      // Granted request on this port
+    logic currentReqOrPending[DCACHE_LSU_PORT_NUM];  // Granted OR pending store request
 
     // ============================================
     // Real Hit/Miss Monitoring (independent of delay mechanism)
@@ -499,16 +518,56 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
             end
         end
 
-        // Per-port busy counter for FA search delay
+        // Per-port sequential search state machine for FA search delay
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-            if (port.rst)
+            if (port.rst) begin
+                searchState[r] <= SEARCH_IDLE;
                 busyCounter[r] <= '0;
-            else if (FADCACHE_SEARCH_DELAY_CYCLES == 0)
+                staleCounter[r] <= '0;
+            end
+            else if (FADCACHE_SEARCH_DELAY_CYCLES == 0) begin
+                searchState[r] <= SEARCH_IDLE;
                 busyCounter[r] <= '0;
-            else if (busyCounter[r] > 0)
-                busyCounter[r] <= busyCounter[r] - 1;
-            else if (currentReqValid[r])
-                busyCounter[r] <= FADCACHE_SEARCH_DELAY_CYCLES;
+                staleCounter[r] <= '0;
+            end
+            else begin
+                case (searchState[r])
+                    SEARCH_IDLE: begin
+                        if (currentReqOrPending[r]) begin
+                            // First access triggers search
+                            searchState[r] <= SEARCH_COUNTING;
+                            busyCounter[r] <= FADCACHE_SEARCH_DELAY_CYCLES;
+                            staleCounter[r] <= '0;
+                        end
+                    end
+                    SEARCH_COUNTING: begin
+                        if (busyCounter[r] > 1) begin
+                            busyCounter[r] <= busyCounter[r] - 1;
+                        end
+                        else begin
+                            // Counter reached 1 → next cycle is READY
+                            searchState[r] <= SEARCH_READY;
+                            busyCounter[r] <= '0;
+                            staleCounter[r] <= '0;
+                        end
+                    end
+                    SEARCH_READY: begin
+                        if (currentReqValid[r]) begin
+                            // Serve this request, start new search
+                            searchState[r] <= SEARCH_COUNTING;
+                            busyCounter[r] <= FADCACHE_SEARCH_DELAY_CYCLES;
+                            staleCounter[r] <= '0;
+                        end
+                        else begin
+                            // No request — count stale cycles
+                            staleCounter[r] <= staleCounter[r] + 1;
+                            if (staleCounter[r] >= STALE_TIMEOUT)
+                                searchState[r] <= SEARCH_IDLE;
+                        end
+                    end
+                    default: searchState[r] <= SEARCH_IDLE;
+                endcase
+            end
         end
 
         // ============================================
@@ -567,8 +626,8 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                     isReplayStore = FALSE;
 
                     if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
-                        // Check both busy counter replays and MSHR conflict replays
-                        if (portBusy[portInRegTagStg[p]] || mshrConflict[p]) begin
+                        // Check both search delay replays and MSHR conflict replays
+                        if ((searchState[portInRegTagStg[p]] != SEARCH_READY && FADCACHE_SEARCH_DELAY_CYCLES != 0) || mshrConflict[p]) begin
                             if (portInRegTagStg[p] < DCACHE_LSU_READ_PORT_NUM) begin
                                 isReplayLoad = TRUE;
                             end
@@ -705,15 +764,24 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
 
         end
 
-        // --- Per-port busy detection (per LSU port) ---
+        // --- Per-port search state detection (per LSU port) ---
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
             currentReqValid[r] = FALSE;
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                 if (portInRegTagStg[p] == r && portInRegGrantTagStg[p])
                     currentReqValid[r] = TRUE;
             end
-            portBusy[r] = (busyCounter[r] > 0);
-            port.pendingSearchActive[r] = portBusy[r];
+
+            // For store ports blocked at arbiter: detect pending request to trigger search.
+            // Stores are blocked at the arbiter during IDLE/SEARCHING, so they never get
+            // a grant. We detect the raw lsuCacheReq to trigger IDLE→SEARCHING.
+            if (r >= DCACHE_LSU_READ_PORT_NUM && port.lsuCacheReq[r] && searchState[r] == SEARCH_IDLE)
+                currentReqOrPending[r] = TRUE;
+            else
+                currentReqOrPending[r] = currentReqValid[r];
+
+            // Export to arbiter: block stores during IDLE and SEARCHING
+            port.pendingSearchActive[r] = (searchState[r] != SEARCH_READY) && (FADCACHE_SEARCH_DELAY_CYCLES != 0);
         end
 
         // Export real hit/miss counters
@@ -737,7 +805,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
             end
 
             if (r < DCACHE_LSU_PORT_NUM) begin
-                // LSU port (load or store) - subject to busy counter delay
+                // LSU port (load or store) - subject to sequential search delay
                 if (FADCACHE_SEARCH_DELAY_CYCLES == 0) begin
                     // No delay - pass through real result
                     muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
@@ -747,19 +815,24 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                     muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
                     muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
                 end
-                else if (portBusy[r]) begin
-                    // BLOCK: port is in cooldown — force replay via mshrConflict=TRUE
-                    muxTagOut[r].tagHit = FALSE;
-                    muxTagOut[r].mshrConflict = TRUE;
-                    muxTagOut[r].mshrReadHit = FALSE;
-                    muxTagOut[r].mshrAddrHit = FALSE;
-                    muxTagOut[r].mshrAddrHitMSHRID = '0;
-                    muxTagOut[r].mshrReadData = '0;
-                end
-                else begin
-                    // SERVE: counter==0, pass through real result
+                else if (searchState[r] == SEARCH_READY) begin
+                    // SERVE: search complete, pass through real result
                     muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
                     muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrAddrHit = mshrAddrHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
+                end
+                else begin
+                    // BLOCK: IDLE or SEARCHING — force replay via mshrConflict=TRUE
+                    // Tag comparison result is blocked (search not complete), but
+                    // MSHR bypass signals pass through: MSHR data is already fetched
+                    // from memory and doesn't depend on the tag search. This is
+                    // critical for loads that allocated an MSHR — they must receive
+                    // MSHR bypass data to signal makeMSHRCanBeInvalidDirect.
+                    muxTagOut[r].tagHit = FALSE;
+                    muxTagOut[r].mshrConflict = TRUE;
                     muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
                     muxTagOut[r].mshrAddrHit = mshrAddrHit[portOutRegTagStg[r]];
                     muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
@@ -857,25 +930,18 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
     end
 
 `ifndef RSD_SYNTHESIS
-    // Debug: per-port busy counter trace (inside multiplexer)
+    // Debug: per-port search state trace (inside multiplexer)
     logic [31:0] dbgMuxQuietCycles;
     always_ff @(posedge port.clk) begin
         if (port.rst) begin
             dbgMuxQuietCycles <= '0;
         end
         else if (FADCACHE_SEARCH_DELAY_CYCLES > 0) begin
-            // Count quiet cycles (no busy port, no active request)
-            if (portBusy[0] || currentReqValid[0])
+            // Count quiet cycles (no active search, no active request)
+            if (searchState[0] != SEARCH_IDLE || currentReqValid[0])
                 dbgMuxQuietCycles <= '0;
             else
                 dbgMuxQuietCycles <= dbgMuxQuietCycles + 1;
-
-            // MUX trace disabled for normal operation — enable for debugging:
-            // if (portBusy[0] || currentReqValid[0]) begin
-            //     $display("[MUX %0t] busy=%b cntr=%0d curReqV=%b",
-            //              $time, portBusy[0], busyCounter[0],
-            //              currentReqValid[0]);
-            // end
         end
     end
 `endif
@@ -928,7 +994,7 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
     always_ff @(posedge port.clk) begin
         if (port.rstStart)
             rstIndex <= '0;
-        else
+        else if (DCACHE_INDEX_NUM > 1)
             rstIndex <= rstIndex + 1;
 
         // データアレイから読み出した後に選択する way は1サイクル前にくるので FF につんでおく

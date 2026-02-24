@@ -61,9 +61,14 @@ function automatic DCacheLineAddr ToLinePartFromFullAddr(input PhyAddrPath addr)
 endfunction
 
 // To a line index from a full address.
+/* verilator lint_off SELRANGE */
 function automatic DCacheIndexPath ToIndexPartFromFullAddr(input PhyAddrPath addr);
-    return addr[PHY_ADDR_WIDTH-DCACHE_TAG_BIT_WIDTH-1 : DCACHE_LINE_BYTE_NUM_BIT_WIDTH];
+    if (DCACHE_INDEX_BIT_WIDTH == 0)
+        return '0;  // Single set: index is always 0
+    else
+        return addr[PHY_ADDR_WIDTH-DCACHE_TAG_BIT_WIDTH-1 : DCACHE_LINE_BYTE_NUM_BIT_WIDTH];
 endfunction
+/* verilator lint_on SELRANGE */
 
 // To a line tag from a full address.
 function automatic DCacheTagPath ToTagPartFromFullAddr(input PhyAddrPath addr);
@@ -80,9 +85,14 @@ function automatic PhyAddrPath BuildFullAddr(input DCacheIndexPath index, input 
 endfunction
 
 // To a part of a line index from a full address.
+/* verilator lint_off SELRANGE */
 function automatic DCacheIndexSubsetPath ToIndexSubsetPartFromFullAddr(input PhyAddrPath addr);
-    return addr[DCACHE_LINE_BYTE_NUM_BIT_WIDTH+DCACHE_INDEX_SUBSET_BIT_WIDTH-1 : DCACHE_LINE_BYTE_NUM_BIT_WIDTH];
+    if (DCACHE_INDEX_SUBSET_BIT_WIDTH == 0)
+        return '0;  // Single set: subset index is always 0
+    else
+        return addr[DCACHE_LINE_BYTE_NUM_BIT_WIDTH+DCACHE_INDEX_SUBSET_BIT_WIDTH-1 : DCACHE_LINE_BYTE_NUM_BIT_WIDTH];
 endfunction
+/* verilator lint_on SELRANGE */
 
 // 0-cleared MSHR entry.
 function automatic MissStatusHandlingRegister ClearedMSHR();
