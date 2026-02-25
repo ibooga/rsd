@@ -95,17 +95,20 @@ localparam CONF_MDT_ENTRY_NUM = 1024;   // The number of prediction table entrie
 // Total capacity = CONF_DCACHE_WAY_NUM * 2^CONF_DCACHE_INDEX_BIT_WIDTH * CONF_DCACHE_LINE_BYTE_NUM
 // The number of ways in a single set
 // This parameter must be a power of two. 1 is OK.
-
-// DEFAULT
-// localparam CONF_DCACHE_WAY_NUM = 2;
-// WIDE&SHALLOW
+//
+// When RSD_USE_FA_DCACHE is defined:
+//   N rows x W ways, searched one row per cycle (true FA)
+//   Total entries = WAY_NUM * 2^INDEX_BIT_WIDTH
+//   Search latency = 2^INDEX_BIT_WIDTH cycles
 localparam CONF_DCACHE_WAY_NUM = 8;
 
-// The number of index bits
-// DEFAULT
-//localparam CONF_DCACHE_INDEX_BIT_WIDTH = 9 - $clog2(CONF_DCACHE_WAY_NUM);
-// WIDE&SHALLOW
-localparam CONF_DCACHE_INDEX_BIT_WIDTH = 0;   // 2^0 = 1 set (true fully-associative)
+// The number of index bits (rows in FA mode)
+// FA mode:  0 = 1x8 (8 entries, 1-cycle search)
+//           1 = 2x8 (16 entries, 2-cycle search)
+//           3 = 8x8 (64 entries, 8-cycle search)
+// SA mode:  standard set-associative indexing
+// localparam CONF_DCACHE_INDEX_BIT_WIDTH = 1;  // 2x8: 16 entries, 2-cycle search
+localparam CONF_DCACHE_INDEX_BIT_WIDTH = 0;   // 1x8: 8 entries, 1-cycle search
 
 // Line size. This parameter must be a power of two.
 localparam CONF_DCACHE_LINE_BYTE_NUM = 8;     

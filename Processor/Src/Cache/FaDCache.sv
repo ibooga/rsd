@@ -86,11 +86,16 @@ function automatic DCacheTagPath FaToTagPartFromFullAddr(input PhyAddrPath addr)
 endfunction
 
 // Build a full address from index and tag parts.
+// In FA mode, tag contains the full address minus line offset; index is just a storage row.
 function automatic PhyAddrPath FaBuildFullAddr(input DCacheIndexPath index, input DCacheTagPath tag);
+`ifdef RSD_USE_FA_DCACHE
+    return {tag, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}};
+`else
     if (DCACHE_INDEX_BIT_WIDTH == 0)
         return {tag, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}};
     else
         return {tag, index, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}};
+`endif
 endfunction
 
 // To a part of a line index from a full address.
@@ -156,6 +161,61 @@ FaTreeLRU_CalcWriteEnable(logic weIn, DCacheWayPath way);
     end
     return we;
 endfunction
+
+`ifdef RSD_USE_FA_DCACHE
+// Global entry ID <-> (row, way) conversion
+function automatic DCacheIndexPath FaEntryToRow(FaDCacheEntryPath entry);
+    return entry >> DCACHE_WAY_BIT_NUM;
+endfunction
+
+function automatic DCacheWayPath FaEntryToWay(FaDCacheEntryPath entry);
+    return entry[DCACHE_WAY_BIT_NUM-1:0];
+endfunction
+
+function automatic FaDCacheEntryPath FaRowWayToEntry(DCacheIndexPath row, DCacheWayPath way);
+    return (FaDCacheEntryPath'(row) << DCACHE_WAY_BIT_NUM) | FaDCacheEntryPath'(way);
+endfunction
+
+// Global LRU: find least-recently-used entry across all N*W entries
+function automatic FaDCacheEntryPath
+FaGlobalLRU_CalcEvictedEntry(FaDCacheGlobalLRU_StatePath state);
+    FaDCacheEntryPath evicted = 0;
+    int pos = 0;
+    for (int i = 0; i < FADCACHE_ENTRY_BIT_NUM; i++) begin
+        evicted = (evicted << 1) + (state[pos + evicted] ? 0 : 1);
+        pos += (1 << i);
+    end
+    return evicted;
+endfunction
+
+// Global LRU: compute updated state marking an entry as recently used
+function automatic FaDCacheGlobalLRU_StatePath
+FaGlobalLRU_CalcUpdatedState(FaDCacheEntryPath entry);
+    FaDCacheGlobalLRU_StatePath next = 0;
+    int pos = 0;
+    for (int i = 0; i < FADCACHE_ENTRY_BIT_NUM; i++) begin
+        for (int j = 0; j < (1 << i); j++) begin
+            next[pos + j] = entry[FADCACHE_ENTRY_BIT_NUM - 1 - i];
+        end
+        pos += (1 << i);
+    end
+    return next;
+endfunction
+
+// Global LRU: compute write enables for selective update
+function automatic FaDCacheGlobalLRU_StatePath
+FaGlobalLRU_CalcWriteEnable(logic weIn, FaDCacheEntryPath entry);
+    int pos = 0;
+    int c = 0;
+    FaDCacheGlobalLRU_StatePath we = '0;
+    for (int i = 0; i < FADCACHE_ENTRY_BIT_NUM; i++) begin
+        we[pos + c] = weIn;
+        c = (c << 1) + entry[FADCACHE_ENTRY_BIT_NUM - 1 - i];
+        pos += (1 << i);
+    end
+    return we;
+endfunction
+`endif
 
 //
 // Controller to handle the state of DCache.
@@ -450,22 +510,33 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
     // 置き換え情報のインデクスが被ってるかどうか
     logic isReplSameIndex[DCACHE_ARRAY_PORT_NUM];
 
-    // --- Per-Port Sequential Search State Machine ---
-    // Models a sequential tag comparator that takes N cycles per lookup.
-    // IDLE → SEARCHING (N cycles) → READY (serve one request) → SEARCHING ...
+    // --- Per-Port Sequential Search Controller ---
+    // Iterates through all N rows, comparing W tags in parallel per row.
+    // Occupies one array port for N cycles during search.
     typedef enum logic [1:0] {
         SEARCH_IDLE,       // No search in progress
-        SEARCH_COUNTING,   // Search in progress, counter > 0
-        SEARCH_READY       // Search complete, waiting to deliver result
+        SEARCH_ACTIVE,     // Searching rows (port locked for N cycles)
+        SEARCH_DONE        // Result available, waiting for replay to serve
     } SearchState;
 
     SearchState searchState[DCACHE_LSU_PORT_NUM];
-    logic [5:0] busyCounter[DCACHE_LSU_PORT_NUM];
-    logic [5:0] staleCounter[DCACHE_LSU_PORT_NUM];  // Timeout for flushed instructions
+    DCacheIndexPath searchRow[DCACHE_LSU_PORT_NUM];       // Current row being searched
+    DCacheTagPath searchReqTag[DCACHE_LSU_PORT_NUM];      // Tag being searched for
+    logic searchResultHit[DCACHE_LSU_PORT_NUM];           // Accumulated: hit found?
+    DCacheWayPath searchHitWay[DCACHE_LSU_PORT_NUM];      // Which way hit
+    DCacheIndexPath searchHitRow[DCACHE_LSU_PORT_NUM];    // Which row hit
+    logic searchResultValid[DCACHE_LSU_PORT_NUM];         // FALSE if cache modified since search completed
+    logic [6:0] staleCounter[DCACHE_LSU_PORT_NUM];
     localparam STALE_TIMEOUT = 32;
+    logic searchPortBusy[DCACHE_ARRAY_PORT_NUM];          // Lock signal to arbiter
+    DCacheArrayPortIndex searchArrayPort[DCACHE_LSU_PORT_NUM]; // Which array port the search uses
 
     logic currentReqValid[DCACHE_LSU_PORT_NUM];      // Granted request on this port
     logic currentReqOrPending[DCACHE_LSU_PORT_NUM];  // Granted OR pending store request
+
+    // Captured request tag and array port for search trigger
+    DCacheTagPath capturedReqTag[DCACHE_LSU_PORT_NUM];
+    DCacheArrayPortIndex capturedArrayPort[DCACHE_LSU_PORT_NUM];
 
     // ============================================
     // Real Hit/Miss Monitoring (independent of delay mechanism)
@@ -518,48 +589,103 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
             end
         end
 
-        // Per-port sequential search state machine for FA search delay
+        // Per-port sequential search controller for FA search delay
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
             if (port.rst) begin
                 searchState[r] <= SEARCH_IDLE;
-                busyCounter[r] <= '0;
+                searchRow[r] <= '0;
+                searchReqTag[r] <= '0;
+                searchResultHit[r] <= FALSE;
+                searchResultValid[r] <= FALSE;
+                searchHitWay[r] <= '0;
+                searchHitRow[r] <= '0;
                 staleCounter[r] <= '0;
+                searchArrayPort[r] <= '0;
             end
             else if (FADCACHE_SEARCH_DELAY_CYCLES == 0) begin
                 searchState[r] <= SEARCH_IDLE;
-                busyCounter[r] <= '0;
-                staleCounter[r] <= '0;
             end
             else begin
+                // Invalidate search result if any tag write occurs (MSHR eviction)
+                // during SEARCH_DONE — the entry we found may have been evicted.
+                if (searchState[r] == SEARCH_DONE) begin
+                    for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                        if (portInRegGrantTagStg[p] && muxInReg[p].tagWE) begin
+                            searchResultValid[r] <= FALSE;
+                        end
+                    end
+                end
+
                 case (searchState[r])
                     SEARCH_IDLE: begin
                         if (currentReqOrPending[r]) begin
-                            // First access triggers search
-                            searchState[r] <= SEARCH_COUNTING;
-                            busyCounter[r] <= FADCACHE_SEARCH_DELAY_CYCLES;
+                            searchState[r] <= SEARCH_ACTIVE;
+                            searchRow[r] <= '0;  // Start from row 0
+                            searchReqTag[r] <= capturedReqTag[r];
+                            searchResultHit[r] <= FALSE;
+                            searchResultValid[r] <= FALSE;
+                            searchHitWay[r] <= '0;
+                            searchHitRow[r] <= '0;
                             staleCounter[r] <= '0;
+                            searchArrayPort[r] <= capturedArrayPort[r];
                         end
                     end
-                    SEARCH_COUNTING: begin
-                        if (busyCounter[r] > 1) begin
-                            busyCounter[r] <= busyCounter[r] - 1;
+                    SEARCH_ACTIVE: begin
+                        // Check tag comparison results from the PREVIOUS row
+                        // (tag array has 1-cycle read latency)
+                        if (searchRow[r] > 0) begin
+                            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                                if (tagArrayDataOutTmp[w][searchArrayPort[r]] == searchReqTag[r] &&
+                                    tagArrayValidOutTmp[w][searchArrayPort[r]] &&
+                                    !searchResultHit[r]  // First hit wins
+                                ) begin
+                                    searchResultHit[r] <= TRUE;
+                                    searchHitWay[r] <= w[DCACHE_WAY_BIT_NUM-1:0];
+                                    searchHitRow[r] <= searchRow[r] - 1;
+                                end
+                            end
+                        end
+
+                        if (searchRow[r] == DCACHE_INDEX_NUM - 1) begin
+                            // Last row's address was presented; results arrive next cycle
+                            searchState[r] <= SEARCH_DONE;
+                            searchResultValid[r] <= TRUE;  // Valid until MSHR writes
                         end
                         else begin
-                            // Counter reached 1 → next cycle is READY
-                            searchState[r] <= SEARCH_READY;
-                            busyCounter[r] <= '0;
-                            staleCounter[r] <= '0;
+                            searchRow[r] <= searchRow[r] + 1;
                         end
                     end
-                    SEARCH_READY: begin
+                    SEARCH_DONE: begin
+                        // Check the LAST row's tag comparison results
+                        // (only runs once on entry to DONE state)
+                        if (searchRow[r] == DCACHE_INDEX_NUM - 1) begin
+                            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                                if (tagArrayDataOutTmp[w][searchArrayPort[r]] == searchReqTag[r] &&
+                                    tagArrayValidOutTmp[w][searchArrayPort[r]] &&
+                                    !searchResultHit[r]
+                                ) begin
+                                    searchResultHit[r] <= TRUE;
+                                    searchHitWay[r] <= w[DCACHE_WAY_BIT_NUM-1:0];
+                                    searchHitRow[r] <= DCacheIndexPath'(DCACHE_INDEX_NUM - 1);
+                                end
+                            end
+                            // Sentinel: set searchRow to max so this block doesn't run again
+                            searchRow[r] <= '1;
+                        end
+
                         if (currentReqValid[r]) begin
-                            // Serve this request, start new search
-                            searchState[r] <= SEARCH_COUNTING;
-                            busyCounter[r] <= FADCACHE_SEARCH_DELAY_CYCLES;
+                            // Request arrived — serve and start new search
+                            searchState[r] <= SEARCH_ACTIVE;
+                            searchRow[r] <= '0;
+                            searchReqTag[r] <= capturedReqTag[r];
+                            searchResultHit[r] <= FALSE;
+                            searchResultValid[r] <= FALSE;
+                            searchHitWay[r] <= '0;
+                            searchHitRow[r] <= '0;
                             staleCounter[r] <= '0;
+                            searchArrayPort[r] <= capturedArrayPort[r];
                         end
                         else begin
-                            // No request — count stale cycles
                             staleCounter[r] <= staleCounter[r] + 1;
                             if (staleCounter[r] >= STALE_TIMEOUT)
                                 searchState[r] <= SEARCH_IDLE;
@@ -627,7 +753,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
 
                     if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
                         // Check both search delay replays and MSHR conflict replays
-                        if ((searchState[portInRegTagStg[p]] != SEARCH_READY && FADCACHE_SEARCH_DELAY_CYCLES != 0) || mshrConflict[p]) begin
+                        if ((searchState[portInRegTagStg[p]] != SEARCH_DONE && FADCACHE_SEARCH_DELAY_CYCLES != 0) || mshrConflict[p]) begin
                             if (portInRegTagStg[p] < DCACHE_LSU_READ_PORT_NUM) begin
                                 isReplayLoad = TRUE;
                             end
@@ -716,6 +842,31 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
             port.tagArrayValidIn[p]  = muxIn[ portIn ].tagValidIn;
         end
 
+        // --- Search controller: capture request tag and array port ---
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+            capturedReqTag[r] = '0;
+            capturedArrayPort[r] = '0;
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
+                    capturedReqTag[r] = muxInReg[p].tagDataIn;
+                    capturedArrayPort[r] = p[DCACHE_ARRAY_PORT_NUM_BIT_WIDTH-1:0];
+                end
+            end
+            // For stores blocked at arbiter (IDLE state trigger)
+            if (r >= DCACHE_LSU_READ_PORT_NUM && port.lsuCacheReq[r] && searchState[r] == SEARCH_IDLE) begin
+                capturedReqTag[r] = muxIn[r].tagDataIn;
+            end
+        end
+
+        // --- Search controller: port locking and tag array override ---
+        // For INDEX=0 (single row), no port locking or tag override needed.
+        // The tag array always reads the only row via normal pipeline.
+        // For INDEX>0, this will be extended to iterate rows.
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            searchPortBusy[p] = FALSE;
+        end
+        port.searchPortBusy = searchPortBusy;
+
         // --- Tag access stage (D$TAG, MemoryTagAccessStage).
         tagArrayDataOutTmp = port.tagArrayDataOut;
         tagArrayValidOutTmp = port.tagArrayValidOut;
@@ -739,7 +890,6 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                     if (muxInReg[p].tagDataIn == FaToTagPartFromFullAddr(port.mshrAddr[m])) begin
                         // To bypass data from MSHR.
                         if (port.mshrPhase[m] >= MSHR_PHASE_MISS_WRITE_CACHE_REQUEST) begin
-                        //if (port.mshrPhase[m] >= MSHR_PHASE_MISS_WRITE_CACHE_REQUEST) begin
                             mshrReadHit[p] = TRUE;
                         end
                         mshrAddrHit[p] = TRUE;
@@ -780,8 +930,8 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
             else
                 currentReqOrPending[r] = currentReqValid[r];
 
-            // Export to arbiter: block stores during IDLE and SEARCHING
-            port.pendingSearchActive[r] = (searchState[r] != SEARCH_READY) && (FADCACHE_SEARCH_DELAY_CYCLES != 0);
+            // Export to arbiter: block stores during IDLE and ACTIVE
+            port.pendingSearchActive[r] = (searchState[r] != SEARCH_DONE) && (FADCACHE_SEARCH_DELAY_CYCLES != 0);
         end
 
         // Export real hit/miss counters
@@ -796,7 +946,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
         port.uniqueStoreHitCount = uniqueStoreHitCount;
         port.uniqueStoreMissCount = uniqueStoreMissCount;
 
-        // Tag array outputs with per-port busy counter support
+        // Tag array outputs with sequential search controller support
         for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
             // Default: read from tag array
             for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
@@ -815,8 +965,12 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                     muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
                     muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
                 end
-                else if (searchState[r] == SEARCH_READY) begin
-                    // SERVE: search complete, pass through real result
+                else if (searchState[r] == SEARCH_DONE) begin
+                    // SERVE: search complete, pass through live tag comparison result.
+                    // This matches the committed counter-based delay behavior:
+                    // the tag array reads the row via normal pipeline, and we pass
+                    // through the real hit/miss result (repIsHit, mshrConflict).
+                    // For INDEX>0, this will be extended to use stored search results.
                     muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
                     muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
                     muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
@@ -825,12 +979,8 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                     muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
                 end
                 else begin
-                    // BLOCK: IDLE or SEARCHING — force replay via mshrConflict=TRUE
-                    // Tag comparison result is blocked (search not complete), but
-                    // MSHR bypass signals pass through: MSHR data is already fetched
-                    // from memory and doesn't depend on the tag search. This is
-                    // critical for loads that allocated an MSHR — they must receive
-                    // MSHR bypass data to signal makeMSHRCanBeInvalidDirect.
+                    // BLOCK: IDLE or ACTIVE — force replay via mshrConflict=TRUE
+                    // MSHR bypass signals pass through for loads with allocated MSHRs
                     muxTagOut[r].tagHit = FALSE;
                     muxTagOut[r].mshrConflict = TRUE;
                     muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
@@ -857,19 +1007,20 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
             port.dataArrayDirtyIn[p]   = muxInReg[p].dataDirtyIn;
             port.dataArrayWriteWay[p]  = muxInReg[p].tagWE ? muxInReg[p].evictWay : repHitWay[p];
 
-            // If dataArrayDoesReadEvictedWay is valid, instead of a way of dataArrayReadWay, 
+            // If dataArrayDoesReadEvictedWay is valid, instead of a way of dataArrayReadWay,
             // a way specified by a replacement algorithm is read for eviction.
             port.dataArrayDoesReadEvictedWay[p] = muxInReg[p].isVictimEviction;
             port.dataArrayReadWay[p] = repHitWay[p];
-            
+
             port.dataArrayByteWE_In[p] = muxInReg[p].dataByteWE;
             port.dataArrayWE[p] =
                 muxInReg[p].dataWE || (muxInReg[p].dataWE_OnTagHit && repIsHit[p]);
             port.dataArrayIndexIn[p]   = muxInReg[p].indexIn;
         end
 
-        // (rawHitWay override removed — counter-based delay serves with
-        // real repHitWay when counter==0, no mshrConflict gating issue)
+        // (Data array overrides for search serve removed — using live results,
+        // the normal pipeline handles data array reads correctly for INDEX=0.
+        // For INDEX>0, data array overrides will be needed.)
 
         // 置き換え情報の更新
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
@@ -903,6 +1054,11 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                 end
             end
         end
+
+        // (LRU overrides for search delay removed — using live repIsHit,
+        // the normal LRU update logic works correctly: repIsHit is gated by
+        // mshrConflict, so blocked requests don't update LRU. For INDEX>0,
+        // LRU overrides will be needed to use stored search results.)
 
 
         // ---Data array access stage (D$DATA, MemoryAccessStage).
@@ -978,7 +1134,8 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
     // Temporal signals for Vivado
     logic [$bits(DCacheTagValidPath)-1:0] tagArrayOutTmp[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
 
-    // Replacement array signals
+`ifndef RSD_USE_FA_DCACHE
+    // Replacement array signals (per-set LRU, SA mode only)
     logic replArrayWE[DCACHE_TREE_LRU_STATE_BIT_NUM][DCACHE_ARRAY_PORT_NUM];
     DCacheTreeLRU_StatePath replArrayWE_Flat[DCACHE_ARRAY_PORT_NUM];
     DCacheIndexPath replArrayIndex[DCACHE_ARRAY_PORT_NUM];
@@ -986,7 +1143,14 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
     DCacheTreeLRU_StatePath replArrayInFlat[DCACHE_ARRAY_PORT_NUM];
     logic replArrayOut[DCACHE_TREE_LRU_STATE_BIT_NUM][DCACHE_ARRAY_PORT_NUM];
     DCacheTreeLRU_StatePath replArrayOutFlat[DCACHE_ARRAY_PORT_NUM];
+`endif
     DCacheWayPath replArrayResult[DCACHE_ARRAY_PORT_NUM];
+
+`ifdef RSD_USE_FA_DCACHE
+    // Global tree-LRU state register (FA mode)
+    FaDCacheGlobalLRU_StatePath globalLRU_State;
+    FaDCacheEntryPath globalEvictEntry;
+`endif
 
     // Reset signals
     DCacheIndexPath rstIndex;
@@ -1009,6 +1173,31 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
             end
         end
     end
+
+`ifdef RSD_USE_FA_DCACHE
+    // Global LRU register update (FA mode)
+    always_ff @(posedge port.clk) begin
+        if (port.rst) begin
+            globalLRU_State <= '0;
+        end
+        else begin
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (port.replArrayWE[p]) begin
+                    automatic FaDCacheGlobalLRU_StatePath we_mask;
+                    automatic FaDCacheGlobalLRU_StatePath new_val;
+                    automatic FaDCacheEntryPath entry;
+                    entry = FaRowWayToEntry(port.replArrayIndexIn[p], port.replArrayDataIn[p]);
+                    we_mask = FaGlobalLRU_CalcWriteEnable(1'b1, entry);
+                    new_val = FaGlobalLRU_CalcUpdatedState(entry);
+                    for (int b = 0; b < FADCACHE_GLOBAL_LRU_BIT_NUM; b++) begin
+                        if (we_mask[b])
+                            globalLRU_State[b] <= new_val[b];
+                    end
+                end
+            end
+        end
+    end
+`endif
 
 
     generate
@@ -1056,8 +1245,9 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
             );
         end
 
-        // Replacement array instance
-        // This array is not used when the number of ways is oen.
+`ifndef RSD_USE_FA_DCACHE
+        // Replacement array instance (per-set LRU, used in SA mode only)
+        // This array is not used when the number of ways is one.
         for (genvar i = 0; i < DCACHE_TREE_LRU_STATE_BIT_NUM; i++) begin
             BlockTrueDualPortRAM #(
                 .ENTRY_NUM( DCACHE_INDEX_NUM ),
@@ -1071,6 +1261,7 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
                 .rv( replArrayOut[i] )
             );
         end
+`endif
     endgenerate
 
 
@@ -1078,21 +1269,31 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
 
         // Replacement signals
         //
+`ifdef RSD_USE_FA_DCACHE
+        // FA mode: global LRU — eviction target is the globally LRU entry
+        globalEvictEntry = FaGlobalLRU_CalcEvictedEntry(globalLRU_State);
+        port.globalLRU_EvictEntry = globalEvictEntry;
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            replArrayResult[p] = FaEntryToWay(globalEvictEntry);
+            port.replArrayDataOut[p] = replArrayResult[p];
+        end
+`else
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             replArrayIndex[p] = port.replArrayIndexIn[p];
             replArrayWE_Flat[p] = FaTreeLRU_CalcWriteEnable(port.replArrayWE[p], port.replArrayDataIn[p]);
             replArrayInFlat[p] = FaTreeLRU_CalcUpdatedState(port.replArrayDataIn[p]);
-            // Since the replacement information is stored in a different array 
+            // Since the replacement information is stored in a different array
             // for each bit, the bit order is exchanged.
             for (int i = 0; i < DCACHE_TREE_LRU_STATE_BIT_NUM; i++) begin
                 replArrayWE[i][p] = replArrayWE_Flat[p][i];
                 replArrayIn[i][p] = replArrayInFlat[p][i];
-                replArrayOutFlat[p][i] = replArrayOut[i][p];    
+                replArrayOutFlat[p][i] = replArrayOut[i][p];
             end
             // Do not use the output of replArray
             replArrayResult[p] = (DCACHE_WAY_NUM == 1) ? 0 : FaTreeLRU_CalcEvictedWay(replArrayOutFlat[p]);
             port.replArrayDataOut[p] = replArrayResult[p];
         end
+`endif
 
         // Data array signals
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
@@ -1130,7 +1331,7 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
 
         // Way select
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-            dataArrayReadWay[p] = 
+            dataArrayReadWay[p] =
                 dataArrayDoesReadEvictedWayReg[p] ? replArrayResult[p] : dataArrayReadWayReg[p];
             port.dataArrayDataOut[p] = dataArrayOutTmp[dataArrayReadWay[p]][p];
             port.dataArrayDirtyOut[p] = dataArrayDirtyOut[dataArrayReadWay[p]][p];
@@ -1183,12 +1384,14 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
             tagArrayIn[0].tag = 0;
             tagArrayIn[0].valid = FALSE;
 
+`ifndef RSD_USE_FA_DCACHE
             replArrayIndex[0] = rstIndex;
             for (int i = 0; i < DCACHE_TREE_LRU_STATE_BIT_NUM; i++) begin
                 replArrayWE[i][0] = TRUE;
                 replArrayInFlat[0] = 0;
                 replArrayIn[i][0] = 0;
             end
+`endif
         end
     end
 
@@ -1514,6 +1717,7 @@ module FaDCache(
                     FaToIndexPartFromFullAddr(missAddr[i]) == FaToIndexPartFromFullAddr(missAddr[m])
                 ) begin
                     // An access with the same index cannot enter to the MSHR.
+                    // At INDEX=0 (FA mode), all indices are 0, so this serializes all misses.
                     mshrConflict[i] = TRUE;
                 end
             end
@@ -1798,10 +2002,15 @@ module FaDCacheMissHandler(
             end
 
 
+`ifdef RSD_USE_FA_DCACHE
+            // FA mode: victim operations use evictRow; cache write uses evictRow too
+            port.mshrCacheMuxIn[i].indexIn = mshr[i].evictRow;
+`else
             // Both MSHR_PHASE_VICTIM_READ_FROM_CACHE & MSHR_PHASE_MISS_WRITE_CACHE_REQUEST phases
             // use newAddr for a cache index.
             // The other phases do not use an index.
             port.mshrCacheMuxIn[i].indexIn = FaToIndexPartFromFullAddr(mshr[i].newAddr);
+`endif
 
             // Only MSHR_PHASE_MISS_WRITE_CACHE_REQUEST uses tagDataIn, dataByteWE and dataDataIn.
             port.mshrCacheMuxIn[i].tagDataIn = FaToTagPartFromFullAddr(mshr[i].newAddr);
@@ -1856,10 +2065,18 @@ module FaDCacheMissHandler(
                         nextMSHR[i].isAllocatedByStore = portIsAllocatedByStore[i];
                         nextMSHR[i].isUncachable = port.isUncachable[i];
 
+`ifdef RSD_USE_FA_DCACHE
+                        // FA mode: pre-compute eviction target from global LRU
+                        nextMSHR[i].evictWay = FaEntryToWay(port.globalLRU_EvictEntry);
+                        nextMSHR[i].evictRow = FaEntryToRow(port.globalLRU_EvictEntry);
+`else
                         nextMSHR[i].evictWay = '0;
+                        nextMSHR[i].evictRow = '0;
+`endif
 
                         // Don't care
                         nextMSHR[i].flushIndex = '0;
+                        nextMSHR[i].flushWay = '0;
 
                         // Dont'care
                         //nextMSHR[i].line = '0;
@@ -1892,6 +2109,7 @@ module FaDCacheMissHandler(
                         nextMSHR[i].isUncachable = FALSE;
 
                         nextMSHR[i].flushIndex = '0;
+                        nextMSHR[i].flushWay = '0;
 
                         nextMSHR[i].line = '0;
 
@@ -1917,6 +2135,10 @@ module FaDCacheMissHandler(
                     port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
                     port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
                     port.mshrCacheMuxIn[i].isFlushReq = TRUE;
+`ifdef RSD_USE_FA_DCACHE
+                    // FA mode: evict specific way during flush
+                    port.mshrCacheMuxIn[i].evictWay = mshr[i].flushWay;
+`endif
 
                     nextMSHR[i].phase =
                         port.mshrCacheGrt[i] ?
@@ -1926,6 +2148,22 @@ module FaDCacheMissHandler(
                 // FLUSH 2.
                 // Receive a tag of the victime line.
                 MSHR_PHASE_FLUSH_VICTIM_RECEIVE_TAG: begin
+`ifdef RSD_USE_FA_DCACHE
+                    // FA mode: check specific flushWay
+                    if (port.mshrCacheMuxTagOut[i].tagValidOut[mshr[i].flushWay]) begin
+                        nextMSHR[i].victimAddr =
+                            FaBuildFullAddr(
+                                mshr[i].flushIndex,
+                                port.mshrCacheMuxTagOut[i].tagDataOut[mshr[i].flushWay]
+                            );
+                        nextMSHR[i].victimValid = TRUE;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_RECEIVE_DATA;
+                    end
+                    else begin
+                        nextMSHR[i].victimValid = FALSE;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                    end
+`else
                     // Read a victim line.
                     if (port.mshrCacheMuxTagOut[i].tagValidOut) begin
                         nextMSHR[i].victimAddr =
@@ -1941,6 +2179,7 @@ module FaDCacheMissHandler(
                         // Skip receiving data and writing back.
                         nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
                     end
+`endif
                 end
 
                 // FLUSH 3.
@@ -1995,8 +2234,25 @@ module FaDCacheMissHandler(
                 end
 
                 // FLUSH 6.
-                // Ckeck if all cache lines have been written back.
+                // Check if all cache lines have been written back.
                 MSHR_PHASE_FLUSH_CHECK: begin
+`ifdef RSD_USE_FA_DCACHE
+                    // FA mode: iterate all ways at each index
+                    if (mshr[i].flushWay == DCACHE_WAY_NUM - 1) begin
+                        // All ways done at this index
+                        nextMSHR[i].flushWay = '0;
+                        if (&(mshr[i].flushIndex)) begin
+                            nextMSHR[i].flushIndex = '0;
+                            mshrFlushComplete[i] = TRUE;
+                        end
+                        else begin
+                            nextMSHR[i].flushIndex = mshr[i].flushIndex + 1;
+                        end
+                    end
+                    else begin
+                        nextMSHR[i].flushWay = mshr[i].flushWay + 1;
+                    end
+`else
                     if (&(mshr[i].flushIndex)) begin
                         nextMSHR[i].flushIndex = '0;
                         mshrFlushComplete[i] = TRUE;
@@ -2004,6 +2260,7 @@ module FaDCacheMissHandler(
                     else begin
                         nextMSHR[i].flushIndex = mshr[i].flushIndex + 1;
                     end
+`endif
 
                     nextMSHR[i].victimValid = FALSE;
                     nextMSHR[i].victimDirty = FALSE;
@@ -2060,7 +2317,23 @@ module FaDCacheMissHandler(
 
 
                 MSHR_PHASE_VICTIM_RECEIVE_DATA: begin
-                    
+
+`ifdef RSD_USE_FA_DCACHE
+                    // FA mode: evictWay was pre-computed at allocation from global LRU;
+                    // replDataOut still gives the per-row LRU, but we ignore it
+                    // and keep the pre-computed evictWay/evictRow.
+                    if (mshr[i].tagValidOut[mshr[i].evictWay]) begin
+                        nextMSHR[i].victimAddr =
+                            FaBuildFullAddr(
+                                mshr[i].evictRow,
+                                mshr[i].tagDataOut[mshr[i].evictWay]
+                            );
+                        nextMSHR[i].victimValid = TRUE;
+                    end
+                    else begin
+                        nextMSHR[i].victimValid = FALSE;
+                    end
+`else
                     // 置き換え情報
                     nextMSHR[i].evictWay = port.mshrCacheMuxDataOut[i].replDataOut;
                     if (mshr[i].tagValidOut[nextMSHR[i].evictWay]) begin
@@ -2078,6 +2351,7 @@ module FaDCacheMissHandler(
                     else begin
                         nextMSHR[i].victimValid = FALSE;
                     end
+`endif
 
 
                     // Receive cache data.

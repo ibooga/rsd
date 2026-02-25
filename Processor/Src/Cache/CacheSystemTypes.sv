@@ -40,8 +40,14 @@ package CacheSystemTypes;
     typedef logic [DCACHE_LINE_BYTE_NUM-1:0] DCacheByteEnablePath;
 
     // Tag bits
-    localparam DCACHE_TAG_BIT_WIDTH = 
+`ifdef RSD_USE_FA_DCACHE
+    // FA mode: tag = full address minus line offset (no index subtraction)
+    localparam DCACHE_TAG_BIT_WIDTH =
+        PHY_ADDR_WIDTH - DCACHE_LINE_BYTE_NUM_BIT_WIDTH;
+`else
+    localparam DCACHE_TAG_BIT_WIDTH =
         PHY_ADDR_WIDTH - DCACHE_INDEX_BIT_WIDTH - DCACHE_LINE_BYTE_NUM_BIT_WIDTH;
+`endif
     typedef logic [DCACHE_TAG_BIT_WIDTH-1:0] DCacheTagPath;
 
     // Tag+Index bits
@@ -62,6 +68,17 @@ package CacheSystemTypes;
     // DCACHE_TREE_LRU_STATE_BIT_NUM = sum(1+2+4...W/2) = W-1
     localparam DCACHE_TREE_LRU_STATE_BIT_NUM = (DCACHE_WAY_NUM - 1) > 0 ? (DCACHE_WAY_NUM - 1) : 1;
     typedef logic [DCACHE_TREE_LRU_STATE_BIT_NUM-1:0] DCacheTreeLRU_StatePath;
+
+`ifdef RSD_USE_FA_DCACHE
+    // Total FA entries and global entry ID
+    localparam FADCACHE_TOTAL_ENTRIES = DCACHE_WAY_NUM * DCACHE_INDEX_NUM;
+    localparam FADCACHE_ENTRY_BIT_NUM = (FADCACHE_TOTAL_ENTRIES > 1) ? $clog2(FADCACHE_TOTAL_ENTRIES) : 1;
+    typedef logic [FADCACHE_ENTRY_BIT_NUM-1:0] FaDCacheEntryPath;
+
+    // Global tree-LRU state (one state for all entries)
+    localparam FADCACHE_GLOBAL_LRU_BIT_NUM = (FADCACHE_TOTAL_ENTRIES > 1) ? (FADCACHE_TOTAL_ENTRIES - 1) : 1;
+    typedef logic [FADCACHE_GLOBAL_LRU_BIT_NUM-1:0] FaDCacheGlobalLRU_StatePath;
+`endif
 
     // Subset of index for MSHR identifier in ReplayQueue
     // This value MUST be less than or equal to DCACHE_INDEX_BIT_WIDTH.
@@ -175,9 +192,11 @@ package CacheSystemTypes;
 
         // An MSHR entry which is indicating the way to be evicted in DCache.
         DCacheWayPath evictWay;
+        DCacheIndexPath evictRow;  // FA mode: row of evicted entry
 
         // For flush
         DCacheIndexPath flushIndex;
+        DCacheWayPath flushWay;    // FA mode: current way during flush iteration
 
         // AL Ptr info to release MSHR entry when allocator load is flushed
          ActiveListIndexPath activeListPtr;

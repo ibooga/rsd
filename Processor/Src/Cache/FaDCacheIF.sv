@@ -83,6 +83,14 @@ input
     // Per-LSU-port tracking of pending search results during delay
     logic pendingSearchActive[DCACHE_LSU_PORT_NUM];  // Delay in progress for this LSU port
 
+    // Search controller port locking (prevents arbiter from granting busy ports)
+    logic searchPortBusy[DCACHE_ARRAY_PORT_NUM];
+
+`ifdef RSD_USE_FA_DCACHE
+    // Global LRU eviction target (combinational output from array)
+    FaDCacheEntryPath globalLRU_EvictEntry;
+`endif
+
     // Real hit/miss counters (for monitoring actual cache behavior, independent of delay)
     DataPath realLoadHitCount;
     DataPath realLoadMissCount;
@@ -163,6 +171,7 @@ input
         mshrCacheReq,
         dcFlushing,
         pendingSearchActive,
+        searchPortBusy,
     output
         lsuCacheGrt,
         mshrCacheGrt,
@@ -213,6 +222,7 @@ input
         replArrayIndexIn,
         replArrayDataIn,
         pendingSearchActive,
+        searchPortBusy,
         realLoadHitCount,
         realLoadMissCount,
         realStoreHitCount,
@@ -267,6 +277,9 @@ input
         storedLineData,
         storedLineByteWE,
         dcFlushing,
+`ifdef RSD_USE_FA_DCACHE
+        globalLRU_EvictEntry,
+`endif
     output
         mshrCacheReq,
         mshrCacheMuxIn,
@@ -306,6 +319,9 @@ input
         dataArrayDataOut,
         dataArrayDirtyOut,
         replArrayDataOut
+`ifdef RSD_USE_FA_DCACHE
+        , globalLRU_EvictEntry
+`endif
     );
 
 
