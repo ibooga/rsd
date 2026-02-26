@@ -200,6 +200,7 @@ input
         mshrValid,
         mshrPhase,
         mshrData,
+        mshrCacheReq,
     output
         mshrCacheMuxTagOut,
         mshrCacheMuxDataOut,

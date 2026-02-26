@@ -18,12 +18,19 @@ package CacheSystemTypes;
     // The remaining cache parameters must be fixed or calculated by the following
     // parameters.
     localparam DCACHE_WAY_NUM = CONF_DCACHE_WAY_NUM;                 // The number of ways in a single set
-    localparam DCACHE_INDEX_BIT_WIDTH = CONF_DCACHE_INDEX_BIT_WIDTH; // The number of index bits
     localparam DCACHE_LINE_BYTE_NUM = CONF_DCACHE_LINE_BYTE_NUM;     // Line size
     localparam MSHR_NUM = CONF_DCACHE_MSHR_NUM;                      // The number of MSHR entries.
 
-    // Index bits
+    // Index (row) count and bit width.
+    // FA mode: row count is a direct parameter (supports non-power-of-2).
+    // SA mode: row count is 2^INDEX_BIT_WIDTH (must be power of 2).
+`ifdef RSD_USE_FA_DCACHE
+    localparam DCACHE_INDEX_NUM = CONF_DCACHE_FA_ROW_NUM;
+    localparam DCACHE_INDEX_BIT_WIDTH = (DCACHE_INDEX_NUM > 1) ? $clog2(DCACHE_INDEX_NUM) : 0;
+`else
+    localparam DCACHE_INDEX_BIT_WIDTH = CONF_DCACHE_INDEX_BIT_WIDTH;
     localparam DCACHE_INDEX_NUM = 1 << DCACHE_INDEX_BIT_WIDTH;
+`endif
     // Minimum 1-bit to avoid 0-width type when INDEX_BIT_WIDTH = 0
     localparam DCACHE_INDEX_PATH_WIDTH = (DCACHE_INDEX_BIT_WIDTH > 0) ? DCACHE_INDEX_BIT_WIDTH : 1;
     typedef logic [DCACHE_INDEX_PATH_WIDTH-1:0] DCacheIndexPath;
@@ -75,8 +82,13 @@ package CacheSystemTypes;
     localparam FADCACHE_ENTRY_BIT_NUM = (FADCACHE_TOTAL_ENTRIES > 1) ? $clog2(FADCACHE_TOTAL_ENTRIES) : 1;
     typedef logic [FADCACHE_ENTRY_BIT_NUM-1:0] FaDCacheEntryPath;
 
-    // Global tree-LRU state (one state for all entries)
-    localparam FADCACHE_GLOBAL_LRU_BIT_NUM = (FADCACHE_TOTAL_ENTRIES > 1) ? (FADCACHE_TOTAL_ENTRIES - 1) : 1;
+    // Padded entry count (next power of 2) for tree-LRU sizing.
+    // The tree LRU algorithm needs 2^N leaves; for non-power-of-2 entry
+    // counts, we pad the tree and clamp the eviction result.
+    localparam FADCACHE_TOTAL_ENTRIES_POW2 = 1 << FADCACHE_ENTRY_BIT_NUM;
+
+    // Global tree-LRU state (one state for all entries, padded to power-of-2)
+    localparam FADCACHE_GLOBAL_LRU_BIT_NUM = (FADCACHE_TOTAL_ENTRIES_POW2 > 1) ? (FADCACHE_TOTAL_ENTRIES_POW2 - 1) : 1;
     typedef logic [FADCACHE_GLOBAL_LRU_BIT_NUM-1:0] FaDCacheGlobalLRU_StatePath;
 `endif
 
