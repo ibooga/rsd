@@ -567,6 +567,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
     DCacheWayPath searchHitWay[DCACHE_LSU_PORT_NUM];      // Which way hit
     DCacheIndexPath searchHitRow[DCACHE_LSU_PORT_NUM];    // Which row hit
     logic searchResultValid[DCACHE_LSU_PORT_NUM];         // FALSE if cache modified since search completed
+    logic searchMissWriteDetected[DCACHE_LSU_PORT_NUM];  // TRUE if tag write of our tag detected during search
     logic lastRowChecked[DCACHE_LSU_PORT_NUM];            // TRUE after last row results checked in DONE
     logic [6:0] staleCounter[DCACHE_LSU_PORT_NUM];
     localparam STALE_TIMEOUT = 32;
@@ -575,6 +576,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
 
     logic currentReqValid[DCACHE_LSU_PORT_NUM];      // Granted request on this port
     logic currentReqOrPending[DCACHE_LSU_PORT_NUM];  // Granted OR pending store request
+    logic searchMissWriteDetectedComb[DCACHE_LSU_PORT_NUM]; // Comb: registered flag OR same-cycle write match
     logic searchPortConflict[DCACHE_LSU_PORT_NUM];   // Another search already using our target port
     logic muxMshrNeedsCachePort;                     // Any MSHR requesting cache access
 
@@ -641,6 +643,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                 searchReqTag[r] <= '0;
                 searchResultHit[r] <= FALSE;
                 searchResultValid[r] <= FALSE;
+                searchMissWriteDetected[r] <= FALSE;
                 lastRowChecked[r] <= FALSE;
                 searchHitWay[r] <= '0;
                 searchHitRow[r] <= '0;
@@ -664,6 +667,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                             searchReqTag[r] <= capturedReqTag[r];
                             searchResultHit[r] <= FALSE;
                             searchResultValid[r] <= FALSE;
+                            searchMissWriteDetected[r] <= FALSE;
                             lastRowChecked[r] <= FALSE;
                             searchHitWay[r] <= '0;
                             searchHitRow[r] <= '0;
@@ -702,6 +706,19 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
 `endif
                         end
 
+                        // Detect MSHR writes of our tag to already-scanned rows.
+                        // If an MSHR writes our tag to a row we already passed,
+                        // the search misses it and would report a false MISS.
+                        // This causes duplicate tag entries when the MSHR
+                        // completes before serve (mshrAddrHit becomes invisible).
+                        if (DCACHE_INDEX_NUM > 1) begin
+                            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                                if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
+                                    muxInReg[p].tagDataIn == searchReqTag[r])
+                                    searchMissWriteDetected[r] <= TRUE;
+                            end
+                        end
+
                         if (searchRow[r] == DCACHE_INDEX_NUM - 1) begin
                             // Last row's address was presented; results arrive next cycle
                             searchState[r] <= SEARCH_DONE;
@@ -727,6 +744,12 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                                         searchResultValid[r] <= FALSE;
                                 end
                             end
+                            // If a write of our tag was detected during the search
+                            // and the result is MISS, the data was placed in an
+                            // already-scanned row. Force invalid to prevent
+                            // duplicate MSHR allocation.
+                            if (searchMissWriteDetected[r] && !searchResultHit[r])
+                                searchResultValid[r] <= FALSE;
                         end
                         else begin
                             searchRow[r] <= searchRow[r] + 1;
@@ -820,6 +843,20 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                             end
                         end
 
+                        // Continue detecting writes of our tag during DONE
+                        // (MSHR could write our tag after search finished but
+                        // before the result is served). If detected and result
+                        // is MISS, invalidate to prevent duplicate allocation.
+                        if (DCACHE_INDEX_NUM > 1) begin
+                            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                                if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
+                                    muxInReg[p].tagDataIn == searchReqTag[r])
+                                    searchMissWriteDetected[r] <= TRUE;
+                            end
+                            if (searchMissWriteDetected[r] && !searchResultHit[r])
+                                searchResultValid[r] <= FALSE;
+                        end
+
                         if (currentReqValid[r]) begin
                             if (searchPortConflict[r]) begin
                                 // Port conflict — drop to IDLE, will retry next cycle
@@ -845,17 +882,28 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                                     searchState[r] <= SEARCH_IDLE;
                             end
                             else begin
-                                // Tag match (or INDEX=0) — serve and start new search
-                                searchState[r] <= SEARCH_ACTIVE;
-                                searchRow[r] <= '0;
-                                searchReqTag[r] <= capturedReqTag[r];
-                                searchResultHit[r] <= FALSE;
-                                searchResultValid[r] <= FALSE;
-                                lastRowChecked[r] <= FALSE;
-                                searchHitWay[r] <= '0;
-                                searchHitRow[r] <= '0;
-                                staleCounter[r] <= '0;
-                                searchArrayPort[r] <= capturedArrayPort[r];
+                                // Tag match (or INDEX=0) — serve and start new search.
+                                // For multi-row: wait until lastRowChecked is TRUE before
+                                // restarting. Otherwise the ACTIVE restart's NBA
+                                // (lastRowChecked <= FALSE) overwrites the lastRowChecked
+                                // <= TRUE NBA from the first DONE cycle, so the mux output
+                                // never sees lastRowChecked=TRUE and GENUINE MISS never fires.
+                                if (DCACHE_INDEX_NUM <= 1 || lastRowChecked[r]) begin
+                                    searchState[r] <= SEARCH_ACTIVE;
+                                    searchRow[r] <= '0;
+                                    searchReqTag[r] <= capturedReqTag[r];
+                                    searchResultHit[r] <= FALSE;
+                                    searchResultValid[r] <= FALSE;
+                                    searchMissWriteDetected[r] <= FALSE;
+                                    lastRowChecked[r] <= FALSE;
+                                    searchHitWay[r] <= '0;
+                                    searchHitRow[r] <= '0;
+                                    staleCounter[r] <= '0;
+                                    searchArrayPort[r] <= capturedArrayPort[r];
+                                end
+                                // else: DCACHE_INDEX_NUM > 1 && !lastRowChecked
+                                // Stay in DONE one more cycle so lastRowChecked
+                                // becomes TRUE and the mux can evaluate GENUINE MISS.
                             end
                         end
                         else begin
@@ -1180,6 +1228,22 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
         port.uniqueStoreHitCount = uniqueStoreHitCount;
         port.uniqueStoreMissCount = uniqueStoreMissCount;
 
+        // Combinational version of searchMissWriteDetected: includes
+        // the registered flag PLUS a same-cycle check for writes of
+        // our tag happening right now. This closes the 1-cycle NBA
+        // gap that would otherwise allow a GENUINE MISS to be served
+        // before the always_ff invalidation takes effect.
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+            searchMissWriteDetectedComb[r] = searchMissWriteDetected[r];
+            if (DCACHE_INDEX_NUM > 1) begin
+                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
+                        muxInReg[p].tagDataIn == searchReqTag[r])
+                        searchMissWriteDetectedComb[r] = TRUE;
+                end
+            end
+        end
+
         // Tag array outputs with sequential search controller support
         for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
             // Default: read from tag array
@@ -1228,14 +1292,18 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                             end
                             else if (!searchResultHit[r] && searchResultValid[r] &&
                                      !mshrAddrHit[portOutRegTagStg[r]] &&
-                                     !mshrConflict[portOutRegTagStg[r]]) begin
+                                     !mshrConflict[portOutRegTagStg[r]] &&
+                                     !searchMissWriteDetectedComb[r] &&
+                                     lastRowChecked[r]) begin
                                 // GENUINE MISS: search confirmed data not in cache,
-                                // no MSHR already allocated for this address, AND
+                                // no MSHR already allocated for this address,
                                 // no other active MSHR (prevents eviction target
-                                // collision: two concurrent MSHRs in FA mode both
-                                // capture the same globalLRU_EvictEntry, causing
-                                // the second to overwrite the first without victim
-                                // writeback).
+                                // collision), no MSHR write of our tag was
+                                // detected during the search, AND the last row's
+                                // tag results have been checked (without this,
+                                // searchResultHit is incomplete — rows 0..N-2 only
+                                // — and a GENUINE MISS can fire even though the
+                                // entry exists in the last row).
                                 muxTagOut[r].tagHit = FALSE;
                                 muxTagOut[r].mshrConflict = FALSE;
                             end
@@ -2286,6 +2354,25 @@ module FaDCacheMissHandler(
         end
         else begin
             mshr <= nextMSHR;
+`ifdef FADCACHE_DEBUG_SEARCH
+            for (int i = 0; i < MSHR_NUM; i++) begin
+                // Detect allocation: was invalid, becoming valid
+                if (!mshr[i].valid && nextMSHR[i].valid)
+                    $display("[FaDC @%0t] MSHR[%0d] FF_ALLOC addr=%08h tag=%08h evictRow=%0d evictWay=%0d store=%0d",
+                        $time, i, nextMSHR[i].newAddr, FaToTagPartFromFullAddr(nextMSHR[i].newAddr),
+                        nextMSHR[i].evictRow, nextMSHR[i].evictWay, nextMSHR[i].isAllocatedByStore);
+                // Detect write: MISS_WRITE_CACHE_REQUEST → MISS_HANDLING_COMPLETE
+                if (mshr[i].phase == MSHR_PHASE_MISS_WRITE_CACHE_REQUEST &&
+                    nextMSHR[i].phase == MSHR_PHASE_MISS_HANDLING_COMPLETE)
+                    $display("[FaDC @%0t] MSHR[%0d] FF_WRITE tag=%08h row=%0d way=%0d store=%0d",
+                        $time, i, FaToTagPartFromFullAddr(mshr[i].newAddr),
+                        mshr[i].evictRow, mshr[i].evictWay, mshr[i].isAllocatedByStore);
+                // Detect invalidation
+                if (mshr[i].valid && !nextMSHR[i].valid)
+                    $display("[FaDC @%0t] MSHR[%0d] FF_INVALID tag=%08h store=%0d",
+                        $time, i, FaToTagPartFromFullAddr(mshr[i].newAddr), mshr[i].isAllocatedByStore);
+            end
+`endif
         end
     end
 
