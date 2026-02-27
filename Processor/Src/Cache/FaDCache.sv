@@ -685,6 +685,21 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                                     searchHitRow[r] <= searchRow[r] - 1;
                                 end
                             end
+`ifdef FADCACHE_DEBUG_SEARCH
+                            if (DCACHE_INDEX_NUM > 1) begin
+                                $write("[FaDC @%0t] p%0d tag=%08h Row%0d:",
+                                    $time, r, searchReqTag[r], searchRow[r]-1);
+                                for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                                    if (!tagArrayValidOutTmp[w][searchArrayPort[r]])
+                                        $write(" --------");
+                                    else if (tagArrayDataOutTmp[w][searchArrayPort[r]] == searchReqTag[r])
+                                        $write(" %08h*", tagArrayDataOutTmp[w][searchArrayPort[r]]);
+                                    else
+                                        $write(" %08h.", tagArrayDataOutTmp[w][searchArrayPort[r]]);
+                                end
+                                $display("");
+                            end
+`endif
                         end
 
                         if (searchRow[r] == DCACHE_INDEX_NUM - 1) begin
@@ -750,6 +765,47 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                                         searchResultValid[r] <= FALSE;
                                 end
                             end
+`ifdef FADCACHE_DEBUG_SEARCH
+                            if (DCACHE_INDEX_NUM > 1) begin
+                                // Print last row's tag contents
+                                $write("[FaDC @%0t] p%0d tag=%08h Row%0d:",
+                                    $time, r, searchReqTag[r], DCACHE_INDEX_NUM-1);
+                                for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                                    if (!tagArrayValidOutTmp[w][searchArrayPort[r]])
+                                        $write(" --------");
+                                    else if (tagArrayDataOutTmp[w][searchArrayPort[r]] == searchReqTag[r])
+                                        $write(" %08h*", tagArrayDataOutTmp[w][searchArrayPort[r]]);
+                                    else
+                                        $write(" %08h.", tagArrayDataOutTmp[w][searchArrayPort[r]]);
+                                end
+                                $display("");
+                                // Print search result summary
+                                // searchResultHit[r] has rows 0..N-2; check last row inline
+                                begin
+                                    automatic logic dbgHit;
+                                    automatic int dbgRow, dbgWay;
+                                    dbgHit = searchResultHit[r];
+                                    dbgRow = searchHitRow[r];
+                                    dbgWay = searchHitWay[r];
+                                    if (!dbgHit) begin
+                                        for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                                            if (tagArrayDataOutTmp[w][searchArrayPort[r]] == searchReqTag[r] &&
+                                                tagArrayValidOutTmp[w][searchArrayPort[r]]) begin
+                                                dbgHit = 1'b1;
+                                                dbgRow = DCACHE_INDEX_NUM - 1;
+                                                dbgWay = w;
+                                            end
+                                        end
+                                    end
+                                    if (dbgHit)
+                                        $display("[FaDC @%0t] p%0d SEARCH RESULT: HIT row=%0d way=%0d",
+                                            $time, r, dbgRow, dbgWay);
+                                    else
+                                        $display("[FaDC @%0t] p%0d SEARCH RESULT: MISS",
+                                            $time, r);
+                                end
+                            end
+`endif
                         end
                         else begin
                             // Subsequent DONE cycles: precise invalidation
@@ -882,7 +938,15 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
 
                     if (portInRegTagStg[p] < DCACHE_LSU_READ_PORT_NUM && !isReplayLoad) begin
                         // This is a first-access load request - count it
-                        if (repIsHit[p]) begin
+                        // In multi-row FA mode, repIsHit only checks the address-derived
+                        // row, but data may be in any row (placed by global LRU).
+                        // Use the search result instead, which scanned all rows.
+                        logic loadHitDetected;
+                        if (DCACHE_INDEX_NUM > 1)
+                            loadHitDetected = searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]];
+                        else
+                            loadHitDetected = repIsHit[p];
+                        if (loadHitDetected) begin
                             incLoadHit = TRUE;
                             incUniqueLoadHit = TRUE;
                         end
@@ -893,7 +957,12 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                     end
                     else if (portInRegTagStg[p] == DCACHE_LSU_WRITE_PORT_BEGIN && !isReplayStore) begin
                         // This is a first-access store request - count it
-                        if (repIsHit[p]) begin
+                        logic storeHitDetected;
+                        if (DCACHE_INDEX_NUM > 1)
+                            storeHitDetected = searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]];
+                        else
+                            storeHitDetected = repIsHit[p];
+                        if (storeHitDetected) begin
                             incStoreHit = TRUE;
                             incUniqueStoreHit = TRUE;
                         end
