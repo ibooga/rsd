@@ -748,7 +748,7 @@ module DCacheArray(DCacheIF.DCacheArray port);
         end
 
         // Replacement array instance
-        // This array is not used when the number of ways is oen.
+        // This array is not used when the number of ways is one.
         for (genvar i = 0; i < DCACHE_TREE_LRU_STATE_BIT_NUM; i++) begin
             BlockTrueDualPortRAM #(
                 .ENTRY_NUM( DCACHE_INDEX_NUM ),

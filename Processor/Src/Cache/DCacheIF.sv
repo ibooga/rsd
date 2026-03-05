@@ -70,10 +70,24 @@ input
     //     割り当ての結果，キャッシュの p 番目のポートに要求が来たかどうか
     //   cacheArrayInSel[P] = r: 
     //     上記の R 個 リクエストのうち，r 番目 が
-    //     キャッシュの p 番目のポートに割り当てられた
+     //     キャッシュの p 番目のポートに割り当てられた
     //   cacheArrayOutSel[r] = p: 
     //     上記の R 個 リクエストのうち，r 番目 が
-    //     キャッシュの p 番目のポートに割り当てられた
+     //     キャッシュの p 番目のポートに割り当てられた
+
+    // Multiplexer
+    //
+    // For a total of R access requests from the following two locations,
+    // grants are returned up to the number of DCache ports.
+    // load unit/store unit: port.lsuCacheReq
+    // All mshr entries: mshrCacheReq
+    //
+    // cacheArrayInGrant[p]=TRUE or FALSE
+    // As a result of allocation, did a request come to the pth port of the cache?
+    // cacheArrayInSel[P] = r:
+    // Of the R requests above, the rth request was allocated to the pth port of the cache.
+    // cacheArrayOutSel[r] = p:
+    // Of the R requests above, the rth request was allocated to the pth port of the cache.
     logic                   cacheArrayInGrant[DCACHE_ARRAY_PORT_NUM];
     DCacheMuxPortIndexPath  cacheArrayInSel[DCACHE_ARRAY_PORT_NUM];
     DCacheArrayPortIndex    cacheArrayOutSel[DCACHE_MUX_PORT_NUM];
