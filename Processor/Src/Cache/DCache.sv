@@ -644,15 +644,12 @@ endmodule : DCacheArrayPortMultiplexer
 // Tag/data/dirty bits array.
 //
 module DCacheArray(DCacheIF.DCacheArray port);
-    // Data+dirty array signals (per-way wide arrays with byte write enable)
-    // Merges 8 per-byte-lane data RAMs + 1 dirty RAM into a single
-    // 65-bit wide RAM per way (ASIC SRAM compatible with BWEB pins).
-    localparam DCACHE_DATA_DIRTY_BIT_WIDTH = DCACHE_LINE_BIT_WIDTH + 1;
+    // Data array signals (per-way wide arrays with byte write enable, clean 64-bit)
     logic dataArrayWE[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
     DCacheByteEnablePath dataArrayByteWE[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
     DCacheIndexPath dataArrayIndex[DCACHE_ARRAY_PORT_NUM];
-    logic [DCACHE_DATA_DIRTY_BIT_WIDTH-1:0] dataArrayWideIn[DCACHE_ARRAY_PORT_NUM];
-    logic [DCACHE_DATA_DIRTY_BIT_WIDTH-1:0] dataArrayWideOut[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+    DCacheLinePath  dataArrayIn[DCACHE_ARRAY_PORT_NUM];
+    DCacheLinePath  dataArrayOut[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
     DCacheWayPath   dataArrayReadWayReg[DCACHE_ARRAY_PORT_NUM];
     DCacheWayPath   dataArrayReadWay[DCACHE_ARRAY_PORT_NUM];
     logic           dataArrayDoesReadEvictedWayReg[DCACHE_ARRAY_PORT_NUM];
@@ -665,13 +662,16 @@ module DCacheArray(DCacheIF.DCacheArray port);
     // Temporal signals for Vivado
     logic [$bits(DCacheTagValidPath)-1:0] tagArrayOutTmp[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
 
-    // Replacement array signals
-    logic replArrayWE[DCACHE_TREE_LRU_STATE_BIT_NUM][DCACHE_ARRAY_PORT_NUM];
-    DCacheTreeLRU_StatePath replArrayWE_Flat[DCACHE_ARRAY_PORT_NUM];
-    DCacheIndexPath replArrayIndex[DCACHE_ARRAY_PORT_NUM];
-    logic replArrayIn[DCACHE_TREE_LRU_STATE_BIT_NUM][DCACHE_ARRAY_PORT_NUM];
-    DCacheTreeLRU_StatePath replArrayInFlat[DCACHE_ARRAY_PORT_NUM];
-    logic replArrayOut[DCACHE_TREE_LRU_STATE_BIT_NUM][DCACHE_ARRAY_PORT_NUM];
+    // Combined dirty+LRU status array signals
+    // Layout: {dirty[WAY_NUM-1:0], lru[LRU_BITS-1:0]}
+    localparam STAT_DIRTY_OFFSET = DCACHE_TREE_LRU_STATE_BIT_NUM;
+    localparam STAT_BIT_WIDTH = DCACHE_WAY_NUM + DCACHE_TREE_LRU_STATE_BIT_NUM;
+    DCacheIndexPath statArrayIndex[DCACHE_ARRAY_PORT_NUM];
+    logic [STAT_BIT_WIDTH-1:0] statArrayWE[DCACHE_ARRAY_PORT_NUM];
+    logic [STAT_BIT_WIDTH-1:0] statArrayIn[DCACHE_ARRAY_PORT_NUM];
+    logic [STAT_BIT_WIDTH-1:0] statArrayOut[DCACHE_ARRAY_PORT_NUM];
+
+    // Derived from stat array output
     DCacheTreeLRU_StatePath replArrayOutFlat[DCACHE_ARRAY_PORT_NUM];
     DCacheWayPath replArrayResult[DCACHE_ARRAY_PORT_NUM];
 
@@ -684,7 +684,8 @@ module DCacheArray(DCacheIF.DCacheArray port);
         else
             rstIndex <= rstIndex + 1;
 
-        // データアレイから読み出した後に選択する way は1サイクル前にくるので FF につんでおく
+        // The way selected after reading from the data array comes 1 cycle earlier,
+        // so it is stored in flip-flops.
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             if (port.rst) begin
                 dataArrayReadWayReg[p] <= '0;
@@ -700,10 +701,10 @@ module DCacheArray(DCacheIF.DCacheArray port);
 
     generate
         for (genvar way = 0; way < DCACHE_WAY_NUM; way++) begin
-            // Data+dirty array instance (per-way wide array with byte write enable)
+            // Data array instance (per-way, clean 64-bit with byte write enable)
             BlockTrueDualPortRAM_ByteWE #(
                 .ENTRY_NUM( DCACHE_INDEX_NUM ),
-                .ENTRY_BIT_SIZE( DCACHE_DATA_DIRTY_BIT_WIDTH ),
+                .ENTRY_BIT_SIZE( DCACHE_LINE_BIT_WIDTH ),
                 .BYTE_NUM( DCACHE_LINE_BYTE_NUM )
                 //.PORT_NUM( DCACHE_ARRAY_PORT_NUM )
             ) dataArray (
@@ -711,8 +712,8 @@ module DCacheArray(DCacheIF.DCacheArray port);
                 .we( dataArrayWE[way] ),
                 .byteWE( dataArrayByteWE[way] ),
                 .rwa( dataArrayIndex ),
-                .wv( dataArrayWideIn ),
-                .rv( dataArrayWideOut[way] )
+                .wv( dataArrayIn ),
+                .rv( dataArrayOut[way] )
             );
 
             // Tag array instance
@@ -728,41 +729,59 @@ module DCacheArray(DCacheIF.DCacheArray port);
                 .rv( tagArrayOutTmp[way] )
             );
         end
-
-        // Replacement array instance
-        // This array is not used when the number of ways is one.
-        for (genvar i = 0; i < DCACHE_TREE_LRU_STATE_BIT_NUM; i++) begin
-            BlockTrueDualPortRAM #(
-                .ENTRY_NUM( DCACHE_INDEX_NUM ),
-                .ENTRY_BIT_SIZE(1)
-                //.PORT_NUM( DCACHE_ARRAY_PORT_NUM )
-            ) replArray (
-                .clk( port.clk ),
-                .we( replArrayWE[i] ),
-                .rwa( replArrayIndex ),
-                .wv( replArrayIn[i] ),
-                .rv( replArrayOut[i] )
-            );
-        end
     endgenerate
 
+    // Combined dirty+LRU status array (register-based, registered read, per-bit WE)
+    BlockTrueDualPortRAM_BitWE #(
+        .ENTRY_NUM( DCACHE_INDEX_NUM ),
+        .ENTRY_BIT_SIZE( STAT_BIT_WIDTH )
+        //.PORT_NUM( DCACHE_ARRAY_PORT_NUM )
+    ) statArray (
+        .clk( port.clk ),
+        .we( statArrayWE ),
+        .rwa( statArrayIndex ),
+        .wv( statArrayIn ),
+        .rv( statArrayOut )
+    );
+
+
+    // Intermediate signals for stat array write computation
+    DCacheTreeLRU_StatePath lruWE_Flat[DCACHE_ARRAY_PORT_NUM];
+    DCacheTreeLRU_StatePath lruInFlat[DCACHE_ARRAY_PORT_NUM];
 
     always_comb begin
 
-        // Replacement signals
-        //
+        // Status array (dirty+LRU) signals
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-            replArrayIndex[p] = port.replArrayIndexIn[p];
-            replArrayWE_Flat[p] = TreeLRU_CalcWriteEnable(port.replArrayWE[p], port.replArrayDataIn[p]);
-            replArrayInFlat[p] = TreeLRU_CalcUpdatedState(port.replArrayDataIn[p]);
-            // Since the replacement information is stored in a different array 
-            // for each bit, the bit order is exchanged.
+            statArrayIndex[p] = port.replArrayIndexIn[p];
+
+            // LRU write: compute per-bit write enables and updated state unconditionally.
+            // TreeLRU_CalcWriteEnable gates on replArrayWE[p], so WE bits are 0 when not writing.
+            lruWE_Flat[p] = TreeLRU_CalcWriteEnable(port.replArrayWE[p], port.replArrayDataIn[p]);
+            lruInFlat[p] = TreeLRU_CalcUpdatedState(port.replArrayDataIn[p]);
+
+            // Build stat array write enables and data:
+            //   bits [DCACHE_TREE_LRU_STATE_BIT_NUM-1 : 0] = LRU
+            //   bits [STAT_BIT_WIDTH-1 : STAT_DIRTY_OFFSET] = dirty (one per way)
+            statArrayWE[p] = '0;
+            statArrayIn[p] = '0;
             for (int i = 0; i < DCACHE_TREE_LRU_STATE_BIT_NUM; i++) begin
-                replArrayWE[i][p] = replArrayWE_Flat[p][i];
-                replArrayIn[i][p] = replArrayInFlat[p][i];
-                replArrayOutFlat[p][i] = replArrayOut[i][p];    
+                statArrayWE[p][i] = lruWE_Flat[p][i];
+                statArrayIn[p][i] = lruInFlat[p][i];
             end
-            // Do not use the output of replArray
+
+            // Dirty write: set single way's dirty bit when data array is written
+            for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                if (port.dataArrayWE[p] && port.dataArrayWriteWay[p] == way) begin
+                    statArrayWE[p][STAT_DIRTY_OFFSET + way] = TRUE;
+                    statArrayIn[p][STAT_DIRTY_OFFSET + way] = port.dataArrayDirtyIn[p];
+                end
+            end
+
+            // Extract LRU from stat array output
+            for (int i = 0; i < DCACHE_TREE_LRU_STATE_BIT_NUM; i++) begin
+                replArrayOutFlat[p][i] = statArrayOut[p][i];
+            end
             replArrayResult[p] = (DCACHE_WAY_NUM == 1) ? 0 : TreeLRU_CalcEvictedWay(replArrayOutFlat[p]);
             port.replArrayDataOut[p] = replArrayResult[p];
         end
@@ -770,8 +789,7 @@ module DCacheArray(DCacheIF.DCacheArray port);
         // Data array signals
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             dataArrayIndex[p] = port.dataArrayIndexIn[p];
-            // Build wide write data: {dirty, line_data}
-            dataArrayWideIn[p] = {port.dataArrayDirtyIn[p], port.dataArrayDataIn[p]};
+            dataArrayIn[p] = port.dataArrayDataIn[p];
             for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
                 dataArrayWE[way][p] = (port.dataArrayWriteWay[p] == way) ? port.dataArrayWE[p] : FALSE;
                 dataArrayByteWE[way][p] = port.dataArrayByteWE_In[p];
@@ -782,12 +800,13 @@ module DCacheArray(DCacheIF.DCacheArray port);
         // Assign temporal signal from tagArray
         tagArrayOut = tagArrayOutTmp;
 
-        // Way select and output extraction from wide arrays
+        // Way select and output extraction
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             dataArrayReadWay[p] =
                 dataArrayDoesReadEvictedWayReg[p] ? replArrayResult[p] : dataArrayReadWayReg[p];
-            port.dataArrayDataOut[p] = dataArrayWideOut[dataArrayReadWay[p]][p][DCACHE_LINE_BIT_WIDTH-1:0];
-            port.dataArrayDirtyOut[p] = dataArrayWideOut[dataArrayReadWay[p]][p][DCACHE_LINE_BIT_WIDTH];
+            port.dataArrayDataOut[p] = dataArrayOut[dataArrayReadWay[p]][p];
+            // Dirty comes from the stat array (registered read, same pipeline delay as data)
+            port.dataArrayDirtyOut[p] = statArrayOut[p][STAT_DIRTY_OFFSET + dataArrayReadWay[p]];
         end
 
 
@@ -798,7 +817,7 @@ module DCacheArray(DCacheIF.DCacheArray port);
             tagArrayIn[p].valid = port.tagArrayValidIn[p];
 
             for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
-                tagArrayWE[way][p] = 
+                tagArrayWE[way][p] =
                     port.tagArrayWE[p] && (way == port.tagArrayWriteWay[p]);
 
                 port.tagArrayDataOut[way][p]  = tagArrayOut[way][p].tag;
@@ -814,10 +833,11 @@ module DCacheArray(DCacheIF.DCacheArray port);
                     dataArrayByteWE[way][p] = '0;
                     tagArrayWE[way][p] = FALSE;
                 end
+                statArrayWE[p] = '0;
             end
 
             // Port 0 is used for reset.
-            dataArrayWideIn[0] = {1'b0, {DCACHE_LINE_BYTE_NUM{8'hcd}}};
+            dataArrayIn[0] = {DCACHE_LINE_BYTE_NUM{8'hcd}};
             for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
                 dataArrayWE[way][0] = TRUE;
                 dataArrayByteWE[way][0] = {DCACHE_LINE_BYTE_NUM{1'b1}};
@@ -831,12 +851,10 @@ module DCacheArray(DCacheIF.DCacheArray port);
             tagArrayIn[0].tag = 0;
             tagArrayIn[0].valid = FALSE;
 
-            replArrayIndex[0] = rstIndex;
-            for (int i = 0; i < DCACHE_TREE_LRU_STATE_BIT_NUM; i++) begin
-                replArrayWE[i][0] = TRUE;
-                replArrayInFlat[0] = 0;
-                replArrayIn[i][0] = 0;
-            end
+            // Reset stat array: clear all dirty and LRU bits
+            statArrayIndex[0] = rstIndex;
+            statArrayWE[0] = {STAT_BIT_WIDTH{1'b1}};
+            statArrayIn[0] = '0;
         end
     end
 
