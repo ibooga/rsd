@@ -132,6 +132,92 @@ module BlockTrueDualPortRAM #(
 endmodule : BlockTrueDualPortRAM
 
 
+// True Dual Port RAM with per-byte write enable ( 2-read/write )
+// Merges per-byte-lane data + extra bits (e.g. dirty) into a single wide array.
+// Byte-addressable portion: bits [BYTE_NUM*8-1 : 0], controlled by byteWE.
+// Extra bits (above byte range): always written atomically when master WE is asserted.
+// For ASIC: maps to SRAM macros with BWEB (byte write enable) pins.
+module BlockTrueDualPortRAM_ByteWE #(
+    parameter ENTRY_NUM = 64,
+    parameter ENTRY_BIT_SIZE = 65,
+    parameter BYTE_NUM = 8,
+    parameter PORT_NUM = 2  // Do NOT change this parameter to synthesize True Dual Port RAM
+)(
+    input  logic clk,
+    input  logic we[PORT_NUM],
+    input  logic [BYTE_NUM-1:0] byteWE[PORT_NUM],
+    input  logic [(ENTRY_NUM <= 1 ? 1 : $clog2(ENTRY_NUM))-1:0] rwa[PORT_NUM],
+    input  logic [ENTRY_BIT_SIZE-1:0] wv[PORT_NUM],
+    output logic [ENTRY_BIT_SIZE-1:0] rv[PORT_NUM]
+);
+    localparam INDEX_BIT_SIZE = (ENTRY_NUM <= 1) ? 1 : $clog2(ENTRY_NUM);
+    localparam BYTE_SIZE = 8;
+    localparam DATA_BITS = BYTE_NUM * BYTE_SIZE;
+
+    typedef logic [INDEX_BIT_SIZE-1:0] Address;
+    typedef logic [ENTRY_BIT_SIZE-1:0] Value;
+
+`ifdef RSD_SYNTHESIS_OPT_MICROSEMI
+    Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "lsram"
+`else
+    Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
+`endif
+
+`ifdef RSD_SYNTHESIS_DESIGN_COMPILER
+    always_ff @(posedge clk) begin
+        for (int p = 0; p < PORT_NUM; p++) begin
+            rv[p] <= array[rwa[p]];
+            if (we[p]) begin
+                for (int b = 0; b < BYTE_NUM; b++) begin
+                    if (byteWE[p][b])
+                        array[rwa[p]][b*BYTE_SIZE +: BYTE_SIZE] <= wv[p][b*BYTE_SIZE +: BYTE_SIZE];
+                end
+                for (int e = DATA_BITS; e < ENTRY_BIT_SIZE; e++)
+                    array[rwa[p]][e] <= wv[p][e];
+            end
+        end
+    end
+`else
+    generate
+        for (genvar p = 0; p < PORT_NUM; p++) begin
+            always_ff @(posedge clk) begin
+                rv[p] <= array[rwa[p]];
+                if (we[p]) begin
+                    for (int b = 0; b < BYTE_NUM; b++) begin
+                        if (byteWE[p][b])
+                            array[rwa[p]][b*BYTE_SIZE +: BYTE_SIZE] <= wv[p][b*BYTE_SIZE +: BYTE_SIZE];
+                    end
+                    for (int e = DATA_BITS; e < ENTRY_BIT_SIZE; e++)
+                        array[rwa[p]][e] <= wv[p][e];
+                end
+            end
+        end
+    endgenerate
+`endif
+
+    generate
+        for (genvar j = 0; j < PORT_NUM; j++) begin
+            for (genvar i = 0; i < PORT_NUM; i++) begin
+                `RSD_ASSERT_CLK_FMT(
+                    clk,
+                    !(we[i] && we[j] && rwa[i] == rwa[j] && i != j),
+                    ("Multiple ports(%x,%x) write to the same entry.", i, j)
+                );
+            end
+        end
+
+        for (genvar i = 0; i < PORT_NUM; i++) begin
+            `RSD_ASSERT_CLK_FMT(
+                clk,
+                !(rwa[i] >= ENTRY_NUM),
+                ("Port (%x) read from or write to the outside of the RAM array.", i)
+            );
+        end
+    endgenerate
+
+endmodule : BlockTrueDualPortRAM_ByteWE
+
+
 module BlockMultiPortRAM #( 
     parameter ENTRY_NUM = 4, 
     parameter ENTRY_BIT_SIZE = 8, 
