@@ -314,6 +314,9 @@ input
         replArrayWE,
         replArrayIndexIn,
         replArrayDataIn,
+`ifdef RSD_USE_FA_DCACHE
+        initMSHR,
+`endif
     output
         tagArrayDataOut,
         tagArrayValidOut,

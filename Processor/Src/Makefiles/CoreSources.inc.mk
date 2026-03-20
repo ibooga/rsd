@@ -10,7 +10,7 @@ RSD_SRC_CFG = \
 	+define+RSD_MARCH_FP_PIPE \
 	+define+RSD_ENABLE_ZBA \
 	+define+RSD_ENABLE_ZICOND \
-	+define+RSD_USE_FA_DCACHE \
+	#+define+RSD_USE_FA_DCACHE \
 #	+define+FADCACHE_DEBUG_SEARCH \
 #	+define+RSD_USE_FA_DCACHE_disabled \
 #	+define+RSD_MARCH_UNIFIED_LDST_MEM_PIPE \

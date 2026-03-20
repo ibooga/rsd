@@ -253,6 +253,19 @@ FaGlobalLRU_GetPhantomClampMask();
     end
     return mask;
 endfunction
+
+// Priority encoder: find the index of the first invalid (0) entry in the
+// tagValidBitmap.  Returns 0 if all entries are valid (caller must check
+// |(~bitmap) first).
+function automatic FaDCacheEntryPath FaFindFirstInvalidEntry(
+    logic [FADCACHE_TOTAL_ENTRIES-1:0] bitmap
+);
+    for (int i = 0; i < FADCACHE_TOTAL_ENTRIES; i++) begin
+        if (!bitmap[i])
+            return FaDCacheEntryPath'(i);
+    end
+    return '0;
+endfunction
 `endif
 
 //
@@ -453,8 +466,12 @@ module FaDCacheArrayPortArbiter(FaDCacheIF.FaDCacheArrayPortArbiter port);
                 // Only MSHRs can be processed during flush.
                 req[r] = FALSE;
             end
-            else if (r >= DCACHE_LSU_READ_PORT_NUM && port.pendingSearchActive[r]) begin
-                // Store port busy — block grant so MSHR can use the port.
+            else if (r >= DCACHE_LSU_READ_PORT_NUM &&
+                     (port.pendingSearchActive[r] ||
+                      (port.mshrCacheReq[0] || port.mshrCacheReq[1]))) begin
+                // Store port blocked: either its search is active, or an MSHR
+                // needs a cache port. Without this, simultaneous LSU load+store
+                // requests consume both ports, starving the MSHR.
                 req[r] = FALSE;
             end
             else begin
@@ -1561,6 +1578,8 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
     // Global tree-LRU state register (FA mode)
     FaDCacheGlobalLRU_StatePath globalLRU_State;
     FaDCacheEntryPath globalEvictEntry;
+    // Bitmap tracking which tag entries are valid (mirrors tagArray valid bits)
+    logic [FADCACHE_TOTAL_ENTRIES-1:0] tagValidBitmap;
 `endif
 
     // Reset signals
@@ -1617,6 +1636,35 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
                 for (int b = 0; b < FADCACHE_GLOBAL_LRU_BIT_NUM; b++) begin
                     if (phantom_mask[b])
                         globalLRU_State[b] <= 1'b1;
+                end
+            end
+        end
+    end
+
+    // Tag valid bitmap: track which entries have valid tags.
+    // Uses the same tagArrayWE/tagArrayIn signals that drive the tag RAMs,
+    // so the bitmap stays perfectly in sync with the tag array contents.
+    // Additionally, speculatively marks entries when MSHRs allocate to prevent
+    // concurrent MSHRs from picking the same invalid entry as eviction target.
+    always_ff @(posedge port.clk) begin
+        if (port.rst) begin
+            tagValidBitmap <= '0;
+        end
+        else begin
+            // Speculative: mark entry as claimed when MSHR allocates.
+            // Placed first so authoritative tag writes below take priority
+            // (last NBA wins in SystemVerilog).
+            for (int i = 0; i < MSHR_NUM; i++) begin
+                if (port.initMSHR[i])
+                    tagValidBitmap[globalEvictEntry] <= 1'b1;
+            end
+            // Authoritative: track actual tag writes
+            for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                    if (tagArrayWE[way][p]) begin
+                        tagValidBitmap[FaRowWayToEntry(tagArrayIndex[p], DCacheWayPath'(way))]
+                            <= tagArrayIn[p].valid;
+                    end
                 end
             end
         end
@@ -1694,8 +1742,16 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
         // Replacement signals
         //
 `ifdef RSD_USE_FA_DCACHE
-        // FA mode: global LRU — eviction target is the globally LRU entry
-        globalEvictEntry = FaGlobalLRU_CalcEvictedEntry(globalLRU_State);
+        // FA mode: global LRU — eviction target is the globally LRU entry,
+        // but prefer an invalid (empty) entry if one exists.
+        if (|(~tagValidBitmap)) begin
+            // At least one invalid entry — use it instead of evicting a valid one
+            globalEvictEntry = FaFindFirstInvalidEntry(tagValidBitmap);
+        end
+        else begin
+            // All entries valid — fall back to tree-PLRU eviction
+            globalEvictEntry = FaGlobalLRU_CalcEvictedEntry(globalLRU_State);
+        end
         port.globalLRU_EvictEntry = globalEvictEntry;
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             replArrayResult[p] = FaEntryToWay(globalEvictEntry);
