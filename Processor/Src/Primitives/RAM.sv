@@ -78,31 +78,81 @@ module BlockTrueDualPortRAM #(
     typedef logic [INDEX_BIT_SIZE-1: 0] Address;
     typedef logic [ENTRY_BIT_SIZE-1: 0] Value;
 
+`ifdef RSD_SYNTHESIS_GENUS
+    // TSMC 28nm SRAM macro instantiation for matching parameters.
+    // DCache tag array: 64 entries x 14 bits -> TSDN28HPCPUHDB64X14M4MWA
+    generate
+        if (ENTRY_NUM == 64 && ENTRY_BIT_SIZE == 14) begin : gen_sram
+            // Active-low write enable
+            wire web_a = ~we[0];
+            wire web_b = ~we[1];
+            // Per-bit write mask: all-0 when writing (write all bits), all-1 when reading
+            wire [ENTRY_BIT_SIZE-1:0] bweb_a = we[0] ? '0 : '1;
+            wire [ENTRY_BIT_SIZE-1:0] bweb_b = we[1] ? '0 : '1;
+
+            TSDN28HPCPUHDB64X14M4MWA sram_inst (
+                .CLK   ( clk ),
+                // Port A
+                .AA    ( rwa[0] ),
+                .DA    ( wv[0] ),
+                .BWEBA ( bweb_a ),
+                .WEBA  ( web_a ),
+                .CEBA  ( 1'b0 ),
+                .QA    ( rv[0] ),
+                // Port B
+                .AB    ( rwa[1] ),
+                .DB    ( wv[1] ),
+                .BWEBB ( bweb_b ),
+                .WEBB  ( web_b ),
+                .CEBB  ( 1'b0 ),
+                .QB    ( rv[1] ),
+                // Tie test/config pins to recommended defaults
+                .AWT   ( 1'b0 ),
+                .RTSEL ( 2'b01 ),
+                .WTSEL ( 2'b01 ),
+                .PTSEL ( 2'b01 )
+            );
+        end
+        else begin : gen_behavioral
+            // All other parameter combinations: use behavioral model
+            Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
+            for (genvar i = 0; i < PORT_NUM; i++) begin
+                always_ff @(posedge clk) begin
+                    rv[i] <= array[ rwa[i] ];
+                    if(we[i])
+                        array[ rwa[i] ] <= wv[i];
+                end
+            end
+        end
+    endgenerate
+
+`else // !RSD_SYNTHESIS_GENUS
+
 `ifdef RSD_SYNTHESIS_OPT_MICROSEMI
     Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "lsram"
 `else
     Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
 `endif
-    
+
 `ifdef RSD_SYNTHESIS_DESIGN_COMPILER
     // Design Compiler does not accept the statements for Synplify
     always_ff @(posedge clk) begin
         for (int i = 0; i < PORT_NUM; i++) begin
             rv[i] <= array[ rwa[i] ];
-            if(we[i]) 
+            if(we[i])
                 array[ rwa[i] ] <= wv[i];
         end
     end
 `else
     // These statements are for Synplify.
     // The following circuit must be written in a *generate* clause.
-    // This is because Synplify generates a circuit that detects writing to the same address if *generate* clause is not used. 
+    // This is because Synplify generates a circuit that detects writing to the same address if *generate* clause is not used.
     // This circuit does not affect the operation, but a broken circuit is generated due to a bug of Synplify.
     generate
         for (genvar i = 0; i < PORT_NUM; i++) begin
             always_ff @(posedge clk) begin
                 rv[i] <= array[ rwa[i] ];
-                if(we[i]) 
+                if(we[i])
                     array[ rwa[i] ] <= wv[i];
             end
         end
@@ -129,17 +179,17 @@ module BlockTrueDualPortRAM #(
         end
     endgenerate
 
+`endif // RSD_SYNTHESIS_GENUS
+
 endmodule : BlockTrueDualPortRAM
 
 
 // True Dual Port RAM with per-byte write enable ( 2-read/write )
-// Merges per-byte-lane data + extra bits (e.g. dirty) into a single wide array.
-// Byte-addressable portion: bits [BYTE_NUM*8-1 : 0], controlled by byteWE.
-// Extra bits (above byte range): always written atomically when master WE is asserted.
+// Byte-addressable: bits [BYTE_NUM*8-1 : 0], controlled by byteWE.
 // For ASIC: maps to SRAM macros with BWEB (byte write enable) pins.
 module BlockTrueDualPortRAM_ByteWE #(
     parameter ENTRY_NUM = 64,
-    parameter ENTRY_BIT_SIZE = 65,
+    parameter ENTRY_BIT_SIZE = 64,
     parameter BYTE_NUM = 8,
     parameter PORT_NUM = 2  // Do NOT change this parameter to synthesize True Dual Port RAM
 )(
@@ -156,6 +206,71 @@ module BlockTrueDualPortRAM_ByteWE #(
 
     typedef logic [INDEX_BIT_SIZE-1:0] Address;
     typedef logic [ENTRY_BIT_SIZE-1:0] Value;
+
+`ifdef RSD_SYNTHESIS_GENUS
+    // TSMC 28nm SRAM macro instantiation for matching parameters.
+    // DCache data array: 64 entries x 64 bits x 8-byte WE -> TSDN28HPCPUHDB64X64M4MWA
+    generate
+        if (ENTRY_NUM == 64 && ENTRY_BIT_SIZE == 64 && BYTE_NUM == 8) begin : gen_sram
+            // Active-low write enable
+            wire web_a = ~we[0];
+            wire web_b = ~we[1];
+
+            // Expand byte WE to per-bit WE, then invert for active-low BWEB.
+            // When we=0 (read), BWEB is don't-care (SRAM ignores it in read mode).
+            // When we=1 and byteWE[b]=1, the corresponding 8 BWEB bits become 0 (write).
+            // When we=1 and byteWE[b]=0, the corresponding 8 BWEB bits become 1 (mask).
+            logic [ENTRY_BIT_SIZE-1:0] bweb_a, bweb_b;
+            always_comb begin
+                for (int b = 0; b < BYTE_NUM; b++) begin
+                    bweb_a[b*8 +: 8] = {8{~byteWE[0][b]}};
+                    bweb_b[b*8 +: 8] = {8{~byteWE[1][b]}};
+                end
+            end
+
+            TSDN28HPCPUHDB64X64M4MWA sram_inst (
+                .CLK   ( clk ),
+                // Port A
+                .AA    ( rwa[0] ),
+                .DA    ( wv[0] ),
+                .BWEBA ( bweb_a ),
+                .WEBA  ( web_a ),
+                .CEBA  ( 1'b0 ),
+                .QA    ( rv[0] ),
+                // Port B
+                .AB    ( rwa[1] ),
+                .DB    ( wv[1] ),
+                .BWEBB ( bweb_b ),
+                .WEBB  ( web_b ),
+                .CEBB  ( 1'b0 ),
+                .QB    ( rv[1] ),
+                // Tie test/config pins to recommended defaults
+                .AWT   ( 1'b0 ),
+                .RTSEL ( 2'b01 ),
+                .WTSEL ( 2'b01 ),
+                .PTSEL ( 2'b01 )
+            );
+        end
+        else begin : gen_behavioral
+            // All other parameter combinations: use behavioral model
+            Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
+            for (genvar p = 0; p < PORT_NUM; p++) begin
+                always_ff @(posedge clk) begin
+                    rv[p] <= array[rwa[p]];
+                    if (we[p]) begin
+                        for (int b = 0; b < BYTE_NUM; b++) begin
+                            if (byteWE[p][b])
+                                array[rwa[p]][b*BYTE_SIZE +: BYTE_SIZE] <= wv[p][b*BYTE_SIZE +: BYTE_SIZE];
+                        end
+                        for (int e = DATA_BITS; e < ENTRY_BIT_SIZE; e++)
+                            array[rwa[p]][e] <= wv[p][e];
+                    end
+                end
+            end
+        end
+    endgenerate
+
+`else // !RSD_SYNTHESIS_GENUS
 
 `ifdef RSD_SYNTHESIS_OPT_MICROSEMI
     Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "lsram"
@@ -214,6 +329,8 @@ module BlockTrueDualPortRAM_ByteWE #(
             );
         end
     endgenerate
+
+`endif // RSD_SYNTHESIS_GENUS
 
 endmodule : BlockTrueDualPortRAM_ByteWE
 
