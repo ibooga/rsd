@@ -36,10 +36,10 @@ import MemoryMapTypes::*;
 import LoadStoreUnitTypes::*;
 import ActiveListIndexTypes::*;
 
-// Configurable delay for FA search simulation
-// 0 = no delay (original behavior), N = N extra cycles before hit/miss visible
-// Sequential search delay: one cycle per row (set) to search all tags
-localparam FADCACHE_SEARCH_DELAY_CYCLES = DCACHE_INDEX_NUM;
+// Enable the sequential search FSM for fully-associative tag lookup.
+// TRUE = search FSM controls hit/miss visibility (normal operation).
+// FALSE = bypass search FSM, pass through combinational tag result (disabled).
+localparam FADCACHE_SEQUENTIAL_SEARCH_ENABLE = TRUE;
 
 // Merge stored data and fetched line.
 function automatic void FaMergeStoreDataToLine(
@@ -667,7 +667,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                 staleCounter[r] <= '0;
                 searchArrayPort[r] <= '0;
             end
-            else if (FADCACHE_SEARCH_DELAY_CYCLES == 0) begin
+            else if (!FADCACHE_SEQUENTIAL_SEARCH_ENABLE) begin
                 searchState[r] <= SEARCH_IDLE;
             end
             else begin
@@ -991,7 +991,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
 
                     if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
                         // Check both search delay replays and MSHR conflict replays
-                        if ((searchState[portInRegTagStg[p]] != SEARCH_DONE && FADCACHE_SEARCH_DELAY_CYCLES != 0) || mshrConflict[p]) begin
+                        if ((searchState[portInRegTagStg[p]] != SEARCH_DONE && FADCACHE_SEQUENTIAL_SEARCH_ENABLE) || mshrConflict[p]) begin
                             if (portInRegTagStg[p] < DCACHE_LSU_READ_PORT_NUM) begin
                                 isReplayLoad = TRUE;
                             end
@@ -1230,7 +1230,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
                 currentReqOrPending[r] = currentReqValid[r];
 
             // Export to arbiter: block stores during IDLE and ACTIVE
-            port.pendingSearchActive[r] = (searchState[r] != SEARCH_DONE) && (FADCACHE_SEARCH_DELAY_CYCLES != 0);
+            port.pendingSearchActive[r] = (searchState[r] != SEARCH_DONE) && (FADCACHE_SEQUENTIAL_SEARCH_ENABLE);
         end
 
         // Export real hit/miss counters
@@ -1271,7 +1271,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
 
             if (r < DCACHE_LSU_PORT_NUM) begin
                 // LSU port (load or store) - subject to sequential search delay
-                if (FADCACHE_SEARCH_DELAY_CYCLES == 0) begin
+                if (!FADCACHE_SEQUENTIAL_SEARCH_ENABLE) begin
                     // No delay - pass through real result
                     muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
                     muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
@@ -1403,7 +1403,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
         if (DCACHE_INDEX_NUM > 1) begin
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                 for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-                    if (FADCACHE_SEARCH_DELAY_CYCLES != 0 &&
+                    if (FADCACHE_SEQUENTIAL_SEARCH_ENABLE &&
                         portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
                         port.dataArrayWE[p] = muxInReg[p].dataWE;  // Keep unconditional writes (MSHR)
                     end
@@ -1474,7 +1474,7 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
         if (DCACHE_INDEX_NUM > 1) begin
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                 for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-                    if (FADCACHE_SEARCH_DELAY_CYCLES != 0 &&
+                    if (FADCACHE_SEQUENTIAL_SEARCH_ENABLE &&
                         portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
                         // Suppress default repIsHit-based LRU update.
                         // Keep tagWE-based updates (for MSHR paths through LSU port — N/A,
@@ -2331,7 +2331,7 @@ module FaDCache(
         $display("");
         $display("=== FaDCache Real Hit/Miss Statistics ===");
         $display("(Based on actual tag comparison, independent of delay mechanism)");
-        $display("Search Delay Cycles: %0d", FADCACHE_SEARCH_DELAY_CYCLES);
+        $display("Sequential Search: %s", FADCACHE_SEQUENTIAL_SEARCH_ENABLE ? "enabled" : "disabled");
         $display("");
         $display("--- All Accesses (including replays) ---");
         $display("Load Hits:   %0d", port.realLoadHitCount);
