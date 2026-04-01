@@ -152,7 +152,7 @@ input
     // Shared array (tag, data, dirty — instantiated once)
     modport HybDCacheArray(
     input
-        clk, rst, rstStart,
+        clk, rst, rstStart, activeFA,
         tagArrayWE, tagArrayWriteWay, tagArrayIndexIn, tagArrayDataIn, tagArrayValidIn,
         dataArrayDataIn, dataArrayIndexIn, dataArrayDirtyIn, dataArrayByteWE_In,
         dataArrayWE, dataArrayWriteWay, dataArrayReadWay, dataArrayDoesReadEvictedWay,
