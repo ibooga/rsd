@@ -34,6 +34,7 @@ module CacheFlushManager(
     CacheFlushPhase regPhase, nextPhase;
     logic regIcFlushComplete, nextIcFlushComplete;
     logic regDcFlushComplete, nextDcFlushComplete;
+    logic regTriggeredByFenceI, nextTriggeredByFenceI;
 
     // CacheFlushManager <-> MemExecStage, ReplayQueue
     logic cacheFlushComplete;
@@ -51,6 +52,7 @@ module CacheFlushManager(
         nextPhase = regPhase;
         nextIcFlushComplete = regIcFlushComplete;
         nextDcFlushComplete = regDcFlushComplete;
+        nextTriggeredByFenceI = regTriggeredByFenceI;
 
         // to ICache, DCache
         icFlushReq = FALSE;
@@ -64,8 +66,13 @@ module CacheFlushManager(
             nextPhase = PHASE_FREE;
         end
         PHASE_FREE: begin
-            if (port.cacheFlushReq || cacheSystem.dcacheFA_ModeChanged) begin
+            if (port.cacheFlushReq) begin
                 nextPhase = PHASE_SEND_REQUEST;
+                nextTriggeredByFenceI = TRUE;
+            end
+            else if (cacheSystem.dcacheFA_ModeChanged) begin
+                nextPhase = PHASE_SEND_REQUEST;
+                nextTriggeredByFenceI = FALSE;
             end
         end
         PHASE_SEND_REQUEST: begin
@@ -92,7 +99,14 @@ module CacheFlushManager(
         end
         PHASE_WAITING: begin
             cacheFlushComplete = TRUE;
-            if (port.cacheFlushReq) begin
+            if (regTriggeredByFenceI) begin
+                // FENCE.I: stay until the FENCE.I re-issues from replay queue
+                if (port.cacheFlushReq) begin
+                    nextPhase = PHASE_FREE;
+                end
+            end
+            else begin
+                // CSR-triggered mode change: no FENCE.I, return immediately
                 nextPhase = PHASE_FREE;
             end
         end
@@ -112,10 +126,12 @@ module CacheFlushManager(
         if ( port.rst ) begin
             regIcFlushComplete <= FALSE;
             regDcFlushComplete <= FALSE;
+            regTriggeredByFenceI <= FALSE;
         end
         else begin
             regIcFlushComplete <= nextIcFlushComplete;
             regDcFlushComplete <= nextDcFlushComplete;
+            regTriggeredByFenceI <= nextTriggeredByFenceI;
         end
     end
 

@@ -384,14 +384,55 @@ module HybDCache(
 );
 
     // =========================================================================
-    // Mode register
+    // Switch controller — flush → swap → resume
     // =========================================================================
-    logic activeFA;  // 0 = SA, 1 = FA — from CSR or default
+    typedef enum logic [1:0] {
+        HYB_NORMAL,       // Normal operation, activeFA selects controller
+        HYB_FLUSH_WAIT,   // Mode change requested, waiting for flush to start
+        HYB_FLUSH_ACTIVE, // Flush in progress
+        HYB_SWAP          // Flush complete, toggle mode and resume
+    } HybSwitchPhase;
+
+    logic activeFA;           // 0 = SA, 1 = FA
+    logic pendingFA;          // Target mode after switch completes
+    HybSwitchPhase switchPhase;
+
     always_ff @(posedge lsu.clk) begin
-        if (lsu.rst)
-            activeFA <= FALSE;  // Start in SA mode
-        else if (cacheSystem.dcacheFA_ModeChanged)
-            activeFA <= cacheSystem.dcacheFA_Mode;
+        if (lsu.rst) begin
+            activeFA <= FALSE;
+            pendingFA <= FALSE;
+            switchPhase <= HYB_NORMAL;
+        end
+        else begin
+            case (switchPhase)
+                HYB_NORMAL: begin
+                    if (cacheSystem.dcacheFA_ModeChanged) begin
+                        // CSR write detected — begin switch sequence
+                        pendingFA <= cacheSystem.dcacheFA_Mode;
+                        switchPhase <= HYB_FLUSH_WAIT;
+                    end
+                end
+                HYB_FLUSH_WAIT: begin
+                    // The CacheFlushManager picks up dcacheFA_ModeChanged
+                    // and drives dcFlushReq to the active controller.
+                    // Wait for the controller to accept it (dcFlushReqAck)
+                    // and enter flushing mode.
+                    if (activeFA ? faPort.dcFlushing : saPort.dcFlushing)
+                        switchPhase <= HYB_FLUSH_ACTIVE;
+                end
+                HYB_FLUSH_ACTIVE: begin
+                    // Wait for flush to complete
+                    if (activeFA ? faPort.dcFlushComplete : saPort.dcFlushComplete)
+                        switchPhase <= HYB_SWAP;
+                end
+                HYB_SWAP: begin
+                    // Toggle mode and return to normal
+                    activeFA <= pendingFA;
+                    switchPhase <= HYB_NORMAL;
+                end
+                default: switchPhase <= HYB_NORMAL;
+            endcase
+        end
     end
 
     // =========================================================================
