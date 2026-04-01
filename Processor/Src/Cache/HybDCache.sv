@@ -343,6 +343,96 @@ endmodule : HybDCacheArray
 `ifdef RSD_USE_HYB_DCACHE
 
 // =========================================================================
+// Shared sub-modules for HybDCache (copies of DCache originals,
+// adapted to use HybDCacheIF modports)
+// =========================================================================
+
+module HybCacheController(HybDCacheIF.HybDCacheController port);
+    DCachePhase regPhase, nextPhase;
+    logic dcFlushReqAck, dcFlushComplete, mshrBusy, loadStoreBusy;
+
+    always_ff @(posedge port.clk) begin
+        if (port.rst) regPhase <= DCACHE_PHASE_NORMAL;
+        else          regPhase <= nextPhase;
+    end
+
+    always_comb begin
+        nextPhase = regPhase;
+        dcFlushReqAck = FALSE;
+        dcFlushComplete = FALSE;
+        mshrBusy = FALSE;
+        loadStoreBusy = FALSE;
+
+        case (regPhase)
+        default: nextPhase = DCACHE_PHASE_NORMAL;
+        DCACHE_PHASE_NORMAL: begin
+            for (int i = 0; i < MSHR_NUM; i++)
+                if (port.mshrPhase[i] != MSHR_PHASE_INVALID) mshrBusy = TRUE;
+            for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++)
+                if (port.lsuCacheGrtReg[i] || port.lsuCacheGrt[i]) loadStoreBusy = TRUE;
+            dcFlushReqAck = !mshrBusy;
+            if (port.dcFlushReq && dcFlushReqAck)
+                nextPhase = DCACHE_PHASE_FLUSH_PROCESSING;
+        end
+        DCACHE_PHASE_FLUSH_PROCESSING:
+            if (port.mshrFlushComplete) nextPhase = DCACHE_PHASE_FLUSH_COMPLETE;
+        DCACHE_PHASE_FLUSH_COMPLETE: begin
+            dcFlushComplete = TRUE;
+            if (port.flushComplete) nextPhase = DCACHE_PHASE_NORMAL;
+        end
+        endcase
+
+        port.dcFlushReqAck = dcFlushReqAck;
+        port.dcFlushComplete = dcFlushComplete;
+        port.dcFlushing = (regPhase == DCACHE_PHASE_FLUSH_PROCESSING);
+    end
+endmodule : HybCacheController
+
+module HybMemoryReqPortArbiter(HybDCacheIF.HybDCacheMemoryReqPortArbiter port);
+    logic req[MSHR_NUM];
+    logic grant[MSHR_NUM];
+    MSHR_IndexPath memInSel;
+    logic memValid;
+
+    always_comb begin
+        for (int r = 0; r < MSHR_NUM; r++) begin
+            grant[r] = FALSE;
+            req[r] = port.mshrMemReq[r];
+        end
+        memInSel = '0;
+        memValid = FALSE;
+        for (int r = 0; r < MSHR_NUM; r++) begin
+            if (req[r]) begin
+                grant[r] = TRUE;
+                memInSel = r;
+                memValid = TRUE;
+                break;
+            end
+        end
+        port.memInSel = memInSel;
+        port.memValid = memValid;
+        for (int r = 0; r < MSHR_NUM; r++)
+            port.mshrMemGrt[r] = grant[r];
+    end
+endmodule : HybMemoryReqPortArbiter
+
+module HybMemoryReqPortMultiplexer(HybDCacheIF.HybDCacheMemoryReqPortMultiplexer port);
+    MSHR_IndexPath portIn;
+    always_comb begin
+        portIn = port.memInSel;
+        port.memAddr = port.mshrMemMuxIn[portIn].addr;
+        port.memData = port.mshrMemMuxIn[portIn].data;
+        port.memWE = port.mshrMemMuxIn[portIn].we;
+        for (int i = 0; i < MSHR_NUM; i++) begin
+            port.mshrMemMuxOut[i].ack = port.memReqAck;
+            port.mshrMemMuxOut[i].serial = port.memSerial;
+            port.mshrMemMuxOut[i].wserial = port.memWSerial;
+        end
+    end
+endmodule : HybMemoryReqPortMultiplexer
+
+
+// =========================================================================
 // HybDCache top module (Phase 3, isolated controllers)
 //
 // Strategy: SA and FA controller logic are written inline within this
@@ -381,6 +471,11 @@ module HybDCache(
 
     // Shared array
     HybDCacheArray array(hybPort);
+
+    // Shared sub-modules (identical logic for SA and FA)
+    HybCacheController controller(hybPort);
+    HybMemoryReqPortArbiter memArbiter(hybPort);
+    HybMemoryReqPortMultiplexer memMux(hybPort);
 
     // TODO: Phase 3 implementation
     // The following shared and per-controller modules need to be implemented
