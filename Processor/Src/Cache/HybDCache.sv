@@ -338,3 +338,618 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
     end
 
 endmodule : HybDCacheArray
+
+
+`ifdef RSD_USE_HYB_DCACHE
+//
+// --- HybDCache top module ---
+//
+// Instantiates both SA and FA controller paths on separate internal interfaces,
+// a shared array on HybDCacheIF, and muxes signals based on activeFA.
+//
+// Strategy B: combined always_comb with mode-dependent address functions.
+// The sub-modules (arbiter, multiplexer, miss handler) are from existing
+// DCache/FaDCache code, connected through DCacheIF/FaDCacheIF respectively.
+//
+
+// Address splitting helpers — select SA or FA based on mode
+function automatic DCacheIndexPath HybToIndexPartFromFullAddr(
+    input PhyAddrPath addr, input logic faMode
+);
+    if (faMode)
+        return FaToIndexPartFromFullAddr(addr);
+    else
+        return ToIndexPartFromFullAddr(addr);
+endfunction
+
+function automatic DCacheTagPath HybToTagPartFromFullAddr(
+    input PhyAddrPath addr, input logic faMode
+);
+    if (faMode)
+        return FaToTagPartFromFullAddr(addr);
+    else begin
+        // SA tag is narrower — zero-extend to FA tag width
+        automatic DCacheTagPath tag;
+        tag = '0;
+        tag[DCACHE_SA_TAG_BIT_WIDTH-1:0] = addr[PHY_ADDR_WIDTH-1 : PHY_ADDR_WIDTH-DCACHE_SA_TAG_BIT_WIDTH];
+        return tag;
+    end
+endfunction
+
+module HybDCache(
+    LoadStoreUnitIF.DCache lsu,
+    CacheSystemIF.DCache cacheSystem,
+    ControllerIF.DCache ctrl,
+    RecoveryManagerIF.DCacheMissHandler recovery
+);
+
+    // =========================================================================
+    // Mode register
+    // =========================================================================
+    logic activeFA;  // 0 = SA, 1 = FA — from CSR or default
+    always_ff @(posedge lsu.clk) begin
+        if (lsu.rst)
+            activeFA <= FALSE;  // Start in SA mode
+        else if (cacheSystem.dcacheFA_ModeChanged)
+            activeFA <= cacheSystem.dcacheFA_Mode;
+    end
+
+    // =========================================================================
+    // Internal interfaces
+    // =========================================================================
+    // SA controller's interface (connects to SA arbiter, mux, miss handler)
+    DCacheIF saPort(lsu.clk, lsu.rst, lsu.rstStart);
+    // FA controller's interface (connects to FA arbiter, mux, miss handler)
+    FaDCacheIF faPort(lsu.clk, lsu.rst, lsu.rstStart);
+    // Shared array interface
+    HybDCacheIF hybPort(lsu.clk, lsu.rst, lsu.rstStart);
+
+    // =========================================================================
+    // Shared array
+    // =========================================================================
+    assign hybPort.activeFA = activeFA;
+    HybDCacheArray array(hybPort);
+
+    // =========================================================================
+    // SA sub-modules (connected to saPort)
+    // =========================================================================
+    DCacheController saController(saPort);
+    DCacheArrayPortArbiter saArbiter(saPort);
+    DCacheArrayPortMultiplexer saMux(saPort);
+    DCacheMemoryReqPortArbiter saMemArbiter(saPort);
+    DCacheMemoryReqPortMultiplexer saMemMux(saPort);
+    DCacheMissHandler saMissHandler(saPort, recovery);
+
+    // =========================================================================
+    // FA sub-modules (connected to faPort)
+    // =========================================================================
+    FaDCacheController faController(faPort);
+    FaDCacheArrayPortArbiter faArbiter(faPort);
+    FaDCacheArrayPortMultiplexer faMux(faPort);
+    FaDCacheMemoryReqPortArbiter faMemArbiter(faPort);
+    FaDCacheMemoryReqPortMultiplexer faMemMux(faPort);
+    FaDCacheMissHandler faMissHandler(faPort, recovery);
+
+    // =========================================================================
+    // Bridge: active controller's interface ↔ shared array (HybDCacheIF)
+    // =========================================================================
+    // Array inputs: mux active controller's outputs → shared array inputs
+    always_comb begin
+        if (activeFA) begin
+            // FA → shared array
+            hybPort.tagArrayWE        = faPort.tagArrayWE;
+            hybPort.tagArrayWriteWay  = faPort.tagArrayWriteWay;
+            hybPort.tagArrayIndexIn   = faPort.tagArrayIndexIn;
+            hybPort.tagArrayDataIn    = faPort.tagArrayDataIn;
+            hybPort.tagArrayValidIn   = faPort.tagArrayValidIn;
+            hybPort.dataArrayWE       = faPort.dataArrayWE;
+            hybPort.dataArrayIndexIn  = faPort.dataArrayIndexIn;
+            hybPort.dataArrayDataIn   = faPort.dataArrayDataIn;
+            hybPort.dataArrayDirtyIn  = faPort.dataArrayDirtyIn;
+            hybPort.dataArrayByteWE_In = faPort.dataArrayByteWE_In;
+            hybPort.dataArrayWriteWay = faPort.dataArrayWriteWay;
+            hybPort.dataArrayReadWay  = faPort.dataArrayReadWay;
+            hybPort.dataArrayDoesReadEvictedWay = faPort.dataArrayDoesReadEvictedWay;
+            hybPort.replArrayWE       = faPort.replArrayWE;
+            hybPort.replArrayIndexIn  = faPort.replArrayIndexIn;
+            hybPort.replArrayDataIn   = faPort.replArrayDataIn;
+            hybPort.initMSHR          = faPort.initMSHR;
+        end
+        else begin
+            // SA → shared array
+            hybPort.tagArrayWE        = saPort.tagArrayWE;
+            hybPort.tagArrayWriteWay  = saPort.tagArrayWriteWay;
+            hybPort.tagArrayIndexIn   = saPort.tagArrayIndexIn;
+            hybPort.tagArrayDataIn    = saPort.tagArrayDataIn;
+            hybPort.tagArrayValidIn   = saPort.tagArrayValidIn;
+            hybPort.dataArrayWE       = saPort.dataArrayWE;
+            hybPort.dataArrayIndexIn  = saPort.dataArrayIndexIn;
+            hybPort.dataArrayDataIn   = saPort.dataArrayDataIn;
+            hybPort.dataArrayDirtyIn  = saPort.dataArrayDirtyIn;
+            hybPort.dataArrayByteWE_In = saPort.dataArrayByteWE_In;
+            hybPort.dataArrayWriteWay = saPort.dataArrayWriteWay;
+            hybPort.dataArrayReadWay  = saPort.dataArrayReadWay;
+            hybPort.dataArrayDoesReadEvictedWay = saPort.dataArrayDoesReadEvictedWay;
+            hybPort.replArrayWE       = saPort.replArrayWE;
+            hybPort.replArrayIndexIn  = saPort.replArrayIndexIn;
+            hybPort.replArrayDataIn   = saPort.replArrayDataIn;
+            hybPort.initMSHR          = saPort.initMSHR;
+        end
+    end
+
+    // Array outputs: broadcast to both controllers (read-only, both can receive)
+    always_comb begin
+        // SA port reads array outputs
+        saPort.tagArrayDataOut  = hybPort.tagArrayDataOut;
+        saPort.tagArrayValidOut = hybPort.tagArrayValidOut;
+        saPort.dataArrayDataOut = hybPort.dataArrayDataOut;
+        saPort.dataArrayDirtyOut = hybPort.dataArrayDirtyOut;
+        saPort.replArrayDataOut = hybPort.replArrayDataOut;
+
+        // FA port reads array outputs
+        faPort.tagArrayDataOut  = hybPort.tagArrayDataOut;
+        faPort.tagArrayValidOut = hybPort.tagArrayValidOut;
+        faPort.dataArrayDataOut = hybPort.dataArrayDataOut;
+        faPort.dataArrayDirtyOut = hybPort.dataArrayDirtyOut;
+        faPort.replArrayDataOut = hybPort.replArrayDataOut;
+`ifdef RSD_USE_HYB_DCACHE
+        faPort.globalLRU_EvictEntry = hybPort.globalLRU_EvictEntry;
+`endif
+    end
+
+    // =========================================================================
+    // Bridge: active controller ↔ LSU and memory interfaces
+    // =========================================================================
+    // This is the top-level wiring from DCache/FaDCache top modules.
+    // Since both produce identical lsu.* assignments (Investigation 4),
+    // we select the active controller's internal signals.
+
+    logic hit[DCACHE_LSU_PORT_NUM];
+    logic missReq[DCACHE_LSU_PORT_NUM];
+    PhyAddrPath missAddr[DCACHE_LSU_PORT_NUM];
+    logic missIsUncachable[DCACHE_LSU_PORT_NUM];
+    ActiveListIndexPath missActiveListPtr[DCACHE_LSU_PORT_NUM];
+
+    DCacheLinePath storedLineData;
+    logic [DCACHE_LINE_BYTE_NUM-1:0] storedLineByteWE;
+
+    // Pipeline registers
+    PhyAddrPath dcReadAddrRegTagStg[DCACHE_LSU_READ_PORT_NUM];
+    PhyAddrPath dcReadAddrRegDataStg[DCACHE_LSU_READ_PORT_NUM];
+    logic dcReadReqReg[DCACHE_LSU_READ_PORT_NUM];
+    logic lsuCacheGrtReg[DCACHE_LSU_PORT_NUM];
+    logic dcReadUncachableReg[DCACHE_LSU_READ_PORT_NUM];
+    ActiveListIndexPath dcReadActiveListPtrReg[DCACHE_LSU_READ_PORT_NUM];
+    logic dcWriteReqReg;
+    PhyAddrPath dcWriteAddrReg;
+    logic dcWriteUncachableReg;
+
+    logic lsuLoadHasAllocatedMSHR[DCACHE_LSU_READ_PORT_NUM];
+    MSHR_IndexPath lsuLoadMSHRID[DCACHE_LSU_READ_PORT_NUM];
+    logic lsuStoreHasAllocatedMSHR[DCACHE_LSU_WRITE_PORT_NUM];
+    MSHR_IndexPath lsuStoreMSHRID[DCACHE_LSU_WRITE_PORT_NUM];
+    logic lsuMSHRAddrHit[DCACHE_LSU_READ_PORT_NUM];
+    MSHR_IndexPath lsuMSHRAddrHitMSHRID[DCACHE_LSU_READ_PORT_NUM];
+    logic lsuMSHRReadHit[DCACHE_LSU_READ_PORT_NUM];
+    DCacheLinePath lsuMSHRReadData[DCACHE_LSU_READ_PORT_NUM];
+    logic lsuMakeMSHRCanBeInvalidDirect[MSHR_NUM];
+
+    // Select active port for reading
+    // (macros to reduce repetition — activePort references)
+    `define ACTIVE_PORT (activeFA ? faPort : saPort)
+
+`ifndef RSD_SYNTHESIS
+    `ifndef RSD_VIVADO_SIMULATION
+        initial begin
+            for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+                dcReadAddrRegTagStg[i] = '0;
+                dcReadAddrRegDataStg[i] = '0;
+                dcReadUncachableReg[i] = '0;
+                dcReadActiveListPtrReg[i] = '0;
+            end
+            dcWriteAddrReg = '0;
+            dcWriteUncachableReg = '0;
+        end
+    `endif
+`endif
+
+    always_ff @(posedge lsu.clk) begin
+        if (lsu.rst) begin
+            for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+                dcReadReqReg[i] <= FALSE;
+            end
+            for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+                lsuCacheGrtReg[i] <= FALSE;
+            end
+            dcWriteReqReg <= '0;
+        end
+        else begin
+            lsuCacheGrtReg <= activeFA ? faPort.lsuCacheGrt : saPort.lsuCacheGrt;
+
+            for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+                dcReadReqReg[i] <= lsu.dcReadReq[i];
+                dcReadAddrRegTagStg[i] <= lsu.dcReadAddr[i];
+                dcReadUncachableReg[i] <= lsu.dcReadUncachable[i];
+                dcReadActiveListPtrReg[i] <= lsu.dcReadActiveListPtr[i];
+            end
+
+            dcReadAddrRegDataStg <= dcReadAddrRegTagStg;
+
+            dcWriteReqReg <= lsu.dcWriteReq;
+            dcWriteAddrReg <= lsu.dcWriteAddr;
+            dcWriteUncachableReg <= lsu.dcWriteUncachable;
+        end
+    end
+
+    // --- LSU request wiring (address functions selected by mode) ---
+    always_comb begin
+        // Active controller's internal interface
+        // (The inactive controller gets the same inputs but its outputs are ignored
+        //  by the array mux above)
+
+        // Load request → both interfaces (active one's outputs are used)
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            // SA port
+            saPort.lsuCacheReq[(i+DCACHE_LSU_READ_PORT_BEGIN)] = lsu.dcReadReq[i];
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagWE = FALSE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].indexIn = ToIndexPartFromFullAddr(lsu.dcReadAddr[i]);
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagDataIn = HybToTagPartFromFullAddr(lsu.dcReadAddr[i], FALSE);
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagValidIn = TRUE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataDataIn = '0;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataByteWE = '0;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataWE = FALSE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataWE_OnTagHit = FALSE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataDirtyIn = FALSE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].evictWay = '0;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isVictimEviction = FALSE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isFlushReq = FALSE;
+
+            // FA port
+            faPort.lsuCacheReq[(i+DCACHE_LSU_READ_PORT_BEGIN)] = lsu.dcReadReq[i];
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagWE = FALSE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].indexIn = FaToIndexPartFromFullAddr(lsu.dcReadAddr[i]);
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagDataIn = FaToTagPartFromFullAddr(lsu.dcReadAddr[i]);
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagValidIn = TRUE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataDataIn = '0;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataByteWE = '0;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataWE = FALSE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataWE_OnTagHit = FALSE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataDirtyIn = FALSE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].evictWay = '0;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isVictimEviction = FALSE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isFlushReq = FALSE;
+        end
+
+        // Hit detection from active controller
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            if (activeFA) begin
+                hit[i] = faPort.lsuMuxTagOut[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagHit &&
+                         lsuCacheGrtReg[(i+DCACHE_LSU_READ_PORT_BEGIN)];
+            end
+            else begin
+                hit[i] = saPort.lsuMuxTagOut[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagHit &&
+                         lsuCacheGrtReg[(i+DCACHE_LSU_READ_PORT_BEGIN)];
+            end
+        end
+
+        // Load data output
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            if (activeFA) begin
+                lsu.dcReadData[i] = faPort.lsuMuxDataOut[i].dataDataOut;
+            end
+            else begin
+                lsu.dcReadData[i] = saPort.lsuMuxDataOut[i].dataDataOut;
+            end
+            lsu.dcReadHit[i] = hit[i];
+        end
+
+        // Store request → both interfaces
+        for (int i = 0; i < DCACHE_LSU_WRITE_PORT_NUM; i++) begin
+            storedLineData = lsu.dcWriteData;
+            storedLineByteWE = lsu.dcWriteByteWE;
+
+            // SA port
+            saPort.lsuCacheReq[(i+DCACHE_LSU_WRITE_PORT_BEGIN)] = lsu.dcWriteReq;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagWE = FALSE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].indexIn = ToIndexPartFromFullAddr(lsu.dcWriteAddr);
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagDataIn = HybToTagPartFromFullAddr(lsu.dcWriteAddr, FALSE);
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagValidIn = TRUE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataDataIn = storedLineData;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataByteWE = storedLineByteWE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataWE = FALSE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataWE_OnTagHit = TRUE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataDirtyIn = TRUE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].evictWay = '0;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isVictimEviction = FALSE;
+            saPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isFlushReq = FALSE;
+
+            // FA port
+            faPort.lsuCacheReq[(i+DCACHE_LSU_WRITE_PORT_BEGIN)] = lsu.dcWriteReq;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagWE = FALSE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].indexIn = FaToIndexPartFromFullAddr(lsu.dcWriteAddr);
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagDataIn = FaToTagPartFromFullAddr(lsu.dcWriteAddr);
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagValidIn = TRUE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataDataIn = storedLineData;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataByteWE = storedLineByteWE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataWE = FALSE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataWE_OnTagHit = TRUE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataDirtyIn = TRUE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].evictWay = '0;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isVictimEviction = FALSE;
+            faPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isFlushReq = FALSE;
+
+            if (activeFA)
+                lsu.dcWriteReqAck = faPort.lsuCacheGrt[(i+DCACHE_LSU_WRITE_PORT_BEGIN)];
+            else
+                lsu.dcWriteReqAck = saPort.lsuCacheGrt[(i+DCACHE_LSU_WRITE_PORT_BEGIN)];
+        end
+
+        // Store hit detection
+        for (int i = 0; i < DCACHE_LSU_WRITE_PORT_NUM; i++) begin
+            if (activeFA) begin
+                hit[(i+DCACHE_LSU_WRITE_PORT_BEGIN)] =
+                    faPort.lsuMuxTagOut[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagHit &&
+                    lsuCacheGrtReg[(i+DCACHE_LSU_WRITE_PORT_BEGIN)];
+            end
+            else begin
+                hit[(i+DCACHE_LSU_WRITE_PORT_BEGIN)] =
+                    saPort.lsuMuxTagOut[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagHit &&
+                    lsuCacheGrtReg[(i+DCACHE_LSU_WRITE_PORT_BEGIN)];
+            end
+            lsu.dcWriteHit = hit[(i+DCACHE_LSU_WRITE_PORT_BEGIN)];
+        end
+    end
+
+    // --- Stored data → active controller ---
+    always_comb begin
+        saPort.storedLineData = storedLineData;
+        saPort.storedLineByteWE = storedLineByteWE;
+        faPort.storedLineData = storedLineData;
+        faPort.storedLineByteWE = storedLineByteWE;
+    end
+
+    // --- Miss requests ---
+    logic mshrConflict[DCACHE_LSU_PORT_NUM];
+    logic portInitMSHR[MSHR_NUM];
+    PhyAddrPath portInitMSHR_Addr[MSHR_NUM];
+    ActiveListIndexPath portInitMSHR_ActiveListPtr[MSHR_NUM];
+    logic portIsAllocatedByStore[MSHR_NUM];
+    logic portIsUncachable[MSHR_NUM];
+
+    always_comb begin
+        // Miss detection
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            missReq[i] = !hit[i] &&
+                !(activeFA ? faPort.lsuMuxTagOut[i].mshrConflict : saPort.lsuMuxTagOut[i].mshrConflict) &&
+                dcReadReqReg[i] && lsuCacheGrtReg[i];
+            missAddr[i] = dcReadAddrRegTagStg[i];
+            missIsUncachable[i] = dcReadUncachableReg[i];
+            missActiveListPtr[i] = dcReadActiveListPtrReg[i];
+        end
+        for (int i = DCACHE_LSU_WRITE_PORT_BEGIN; i < DCACHE_LSU_WRITE_PORT_NUM + DCACHE_LSU_READ_PORT_NUM; i++) begin
+            missReq[i] = !hit[i] &&
+                !(activeFA ? faPort.lsuMuxTagOut[i].mshrConflict : saPort.lsuMuxTagOut[i].mshrConflict) &&
+                dcWriteReqReg && lsuCacheGrtReg[i];
+            missAddr[i] = dcWriteAddrReg;
+            missIsUncachable[i] = dcWriteUncachableReg;
+            missActiveListPtr[i] = '0;
+        end
+    end
+
+    always_comb begin
+        // MSHR allocation
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            lsuLoadHasAllocatedMSHR[i] = FALSE;
+            lsuLoadMSHRID[i] = '0;
+        end
+        for (int i = 0; i < DCACHE_LSU_WRITE_PORT_NUM; i++) begin
+            lsuStoreHasAllocatedMSHR[i] = FALSE;
+            lsuStoreMSHRID[i] = '0;
+        end
+
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            if (activeFA) begin
+                lsuMSHRAddrHit[i] = faPort.lsuMuxTagOut[i].mshrAddrHit;
+                lsuMSHRAddrHitMSHRID[i] = faPort.lsuMuxTagOut[i].mshrAddrHitMSHRID;
+                lsuMSHRReadHit[i] = faPort.lsuMuxTagOut[i].mshrReadHit;
+                lsuMSHRReadData[i] = faPort.lsuMuxTagOut[i].mshrReadData;
+            end
+            else begin
+                lsuMSHRAddrHit[i] = saPort.lsuMuxTagOut[i].mshrAddrHit;
+                lsuMSHRAddrHitMSHRID[i] = saPort.lsuMuxTagOut[i].mshrAddrHitMSHRID;
+                lsuMSHRReadHit[i] = saPort.lsuMuxTagOut[i].mshrReadHit;
+                lsuMSHRReadData[i] = saPort.lsuMuxTagOut[i].mshrReadData;
+            end
+        end
+
+        for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+            mshrConflict[i] = activeFA ? faPort.lsuMuxTagOut[i].mshrConflict
+                                       : saPort.lsuMuxTagOut[i].mshrConflict;
+        end
+
+        // Address conflict check
+        for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+            for (int m = 0; m < i; m++) begin
+                if (missReq[m] &&
+                    HybToIndexPartFromFullAddr(missAddr[i], activeFA) ==
+                    HybToIndexPartFromFullAddr(missAddr[m], activeFA))
+                    mshrConflict[i] = TRUE;
+            end
+        end
+
+        for (int i = 0; i < MSHR_NUM; i++) begin
+            portInitMSHR[i] = FALSE;
+            portInitMSHR_Addr[i] = '0;
+            portInitMSHR_ActiveListPtr[i] = '0;
+            portIsAllocatedByStore[i] = FALSE;
+            portIsUncachable[i] = FALSE;
+        end
+
+        for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+            if (!missReq[i] || mshrConflict[i]) continue;
+            for (int m = 0; m < MSHR_NUM; m++) begin
+                if (!(activeFA ? faPort.mshrValid[m] : saPort.mshrValid[m]) && !portInitMSHR[m]) begin
+                    portInitMSHR[m] = TRUE;
+                    portInitMSHR_Addr[m] = missAddr[i];
+                    portInitMSHR_ActiveListPtr[m] = missActiveListPtr[i];
+                    portIsUncachable[m] = missIsUncachable[i];
+                    if (i < DCACHE_LSU_READ_PORT_NUM) begin
+                        lsuLoadHasAllocatedMSHR[i] = TRUE;
+                        lsuLoadMSHRID[i] = m;
+                    end
+                    else begin
+                        lsuStoreHasAllocatedMSHR[i-DCACHE_LSU_READ_PORT_NUM] = TRUE;
+                        lsuStoreMSHRID[i-DCACHE_LSU_READ_PORT_NUM] = m;
+                        portIsAllocatedByStore[m] = TRUE;
+                    end
+                    break;
+                end
+            end
+        end
+
+        // Drive active controller's MSHR init signals
+        if (activeFA) begin
+            for (int i = 0; i < MSHR_NUM; i++) begin
+                faPort.initMSHR[i] = portInitMSHR[i];
+                faPort.initMSHR_Addr[i] = portInitMSHR_Addr[i];
+                faPort.initMSHR_ActiveListPtr[i] = portInitMSHR_ActiveListPtr[i];
+                faPort.isAllocatedByStore[i] = portIsAllocatedByStore[i];
+                faPort.isUncachable[i] = portIsUncachable[i];
+                // Inactive SA
+                saPort.initMSHR[i] = FALSE;
+                saPort.initMSHR_Addr[i] = '0;
+                saPort.initMSHR_ActiveListPtr[i] = '0;
+                saPort.isAllocatedByStore[i] = FALSE;
+                saPort.isUncachable[i] = FALSE;
+            end
+        end
+        else begin
+            for (int i = 0; i < MSHR_NUM; i++) begin
+                saPort.initMSHR[i] = portInitMSHR[i];
+                saPort.initMSHR_Addr[i] = portInitMSHR_Addr[i];
+                saPort.initMSHR_ActiveListPtr[i] = portInitMSHR_ActiveListPtr[i];
+                saPort.isAllocatedByStore[i] = portIsAllocatedByStore[i];
+                saPort.isUncachable[i] = portIsUncachable[i];
+                // Inactive FA
+                faPort.initMSHR[i] = FALSE;
+                faPort.initMSHR_Addr[i] = '0;
+                faPort.initMSHR_ActiveListPtr[i] = '0;
+                faPort.isAllocatedByStore[i] = FALSE;
+                faPort.isUncachable[i] = FALSE;
+            end
+        end
+
+        // Grant reg → active controller
+        if (activeFA)
+            faPort.lsuCacheGrtReg = lsuCacheGrtReg;
+        else
+            saPort.lsuCacheGrtReg = lsuCacheGrtReg;
+
+        // LSU output signals
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            lsu.dcReadBusy[i] = mshrConflict[i];
+            lsu.mshrAddrHit[i] = lsuMSHRAddrHit[i];
+            lsu.mshrAddrHitMSHRID[i] = lsuMSHRAddrHitMSHRID[i];
+            lsu.mshrReadHit[i] = lsuMSHRReadHit[i];
+            lsu.mshrReadData[i] = lsuMSHRReadData[i];
+            lsu.loadHasAllocatedMSHR[i] = lsuLoadHasAllocatedMSHR[i];
+            lsu.loadMSHRID[i] = lsuLoadMSHRID[i];
+        end
+        lsu.dcWriteBusy = mshrConflict[DCACHE_LSU_WRITE_PORT_BEGIN];
+        for (int i = 0; i < DCACHE_LSU_WRITE_PORT_NUM; i++) begin
+            lsu.storeHasAllocatedMSHR[i] = lsuStoreHasAllocatedMSHR[i];
+            lsu.storeMSHRID[i] = lsuStoreMSHRID[i];
+        end
+    end
+
+    // --- MSHR can-be-invalid ---
+    always_comb begin
+        for (int i = 0; i < MSHR_NUM; i++) begin
+            lsuMakeMSHRCanBeInvalidDirect[i] = lsu.makeMSHRCanBeInvalidDirect[i];
+        end
+        if (activeFA) begin
+            for (int i = 0; i < MSHR_NUM; i++)
+                faPort.mshrCanBeInvalidDirect[i] = lsuMakeMSHRCanBeInvalidDirect[i];
+            for (int i = 0; i < MSHR_NUM; i++)
+                saPort.mshrCanBeInvalidDirect[i] = FALSE;
+        end
+        else begin
+            for (int i = 0; i < MSHR_NUM; i++)
+                saPort.mshrCanBeInvalidDirect[i] = lsuMakeMSHRCanBeInvalidDirect[i];
+            for (int i = 0; i < MSHR_NUM; i++)
+                faPort.mshrCanBeInvalidDirect[i] = FALSE;
+        end
+    end
+
+    // --- Memory interface (from active controller) ---
+    always_comb begin
+        if (activeFA) begin
+            cacheSystem.dcMemAccessReq.valid = faPort.memValid;
+            cacheSystem.dcMemAccessReq.we = faPort.memWE;
+            cacheSystem.dcMemAccessReq.addr = faPort.memAddr;
+            cacheSystem.dcMemAccessReq.data = faPort.memData;
+            for (int i = 0; i < MSHR_NUM; i++) begin
+                lsu.mshrPhase[i] = faPort.mshrPhase[i];
+                lsu.mshrValid[i] = faPort.mshrValid[i];
+            end
+            faPort.memReqAck = cacheSystem.dcMemAccessReqAck.ack;
+            faPort.memSerial = cacheSystem.dcMemAccessReqAck.serial;
+            faPort.memAccessResult = cacheSystem.dcMemAccessResult;
+            faPort.memWSerial = cacheSystem.dcMemAccessReqAck.wserial;
+            faPort.memAccessResponse = cacheSystem.dcMemAccessResponse;
+            // Inactive SA gets no acks
+            saPort.memReqAck = FALSE;
+            saPort.memSerial = '0;
+            saPort.memAccessResult = '0;
+            saPort.memWSerial = '0;
+            saPort.memAccessResponse = '0;
+        end
+        else begin
+            cacheSystem.dcMemAccessReq.valid = saPort.memValid;
+            cacheSystem.dcMemAccessReq.we = saPort.memWE;
+            cacheSystem.dcMemAccessReq.addr = saPort.memAddr;
+            cacheSystem.dcMemAccessReq.data = saPort.memData;
+            for (int i = 0; i < MSHR_NUM; i++) begin
+                lsu.mshrPhase[i] = saPort.mshrPhase[i];
+                lsu.mshrValid[i] = saPort.mshrValid[i];
+            end
+            saPort.memReqAck = cacheSystem.dcMemAccessReqAck.ack;
+            saPort.memSerial = cacheSystem.dcMemAccessReqAck.serial;
+            saPort.memAccessResult = cacheSystem.dcMemAccessResult;
+            saPort.memWSerial = cacheSystem.dcMemAccessReqAck.wserial;
+            saPort.memAccessResponse = cacheSystem.dcMemAccessResponse;
+            // Inactive FA gets no acks
+            faPort.memReqAck = FALSE;
+            faPort.memSerial = '0;
+            faPort.memAccessResult = '0;
+            faPort.memWSerial = '0;
+            faPort.memAccessResponse = '0;
+        end
+
+        // No search done signal for SA mode
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++)
+            lsu.fadcacheSearchDone[r] = TRUE;
+    end
+
+    // --- CacheFlushManager (from active controller) ---
+    always_comb begin
+        if (activeFA) begin
+            cacheSystem.dcFlushReqAck = faPort.dcFlushReqAck;
+            cacheSystem.dcFlushComplete = faPort.dcFlushComplete;
+            faPort.dcFlushReq = cacheSystem.dcFlushReq;
+            faPort.flushComplete = cacheSystem.flushComplete;
+            saPort.dcFlushReq = FALSE;
+            saPort.flushComplete = FALSE;
+        end
+        else begin
+            cacheSystem.dcFlushReqAck = saPort.dcFlushReqAck;
+            cacheSystem.dcFlushComplete = saPort.dcFlushComplete;
+            saPort.dcFlushReq = cacheSystem.dcFlushReq;
+            saPort.flushComplete = cacheSystem.flushComplete;
+            faPort.dcFlushReq = FALSE;
+            faPort.flushComplete = FALSE;
+        end
+    end
+
+endmodule : HybDCache
+`endif // RSD_USE_HYB_DCACHE

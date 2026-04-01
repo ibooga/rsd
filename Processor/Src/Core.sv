@@ -185,7 +185,9 @@ output
         LoadQueue loadQueue( loadStoreUnitIF, recoveryManagerIF );
         StoreQueue storeQueue( loadStoreUnitIF, recoveryManagerIF );
         StoreCommitter storeCommitter(loadStoreUnitIF, recoveryManagerIF, ioUnitIF, debugIF, perfCounterIF);
-`ifdef RSD_USE_FA_DCACHE
+`ifdef RSD_USE_HYB_DCACHE
+        HybDCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF);
+`elsif RSD_USE_FA_DCACHE
         FaDCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF);
 `else
         DCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF);
