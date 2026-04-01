@@ -1537,22 +1537,17 @@ endmodule : FaDCacheArrayPortMultiplexer
 // Tag/data/dirty bits array.
 //
 module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
-    // Data array signals
+    // Data array signals (per-way wide arrays with byte write enable, clean 64-bit)
     logic dataArrayWE[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
-    logic dataArrayByteWE[DCACHE_LINE_BYTE_NUM][DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+    DCacheByteEnablePath dataArrayByteWE[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
     DCacheIndexPath dataArrayIndex[DCACHE_ARRAY_PORT_NUM];
-    BytePath        dataArrayIn[DCACHE_LINE_BYTE_NUM][DCACHE_ARRAY_PORT_NUM];
-    BytePath        dataArrayOut[DCACHE_LINE_BYTE_NUM][DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+    DCacheLinePath  dataArrayIn[DCACHE_ARRAY_PORT_NUM];
+    DCacheLinePath  dataArrayOut[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
     logic           dataArrayDirtyIn[DCACHE_ARRAY_PORT_NUM];
     logic           dataArrayDirtyOut[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
     DCacheWayPath   dataArrayReadWayReg[DCACHE_ARRAY_PORT_NUM];
     DCacheWayPath   dataArrayReadWay[DCACHE_ARRAY_PORT_NUM];
     logic           dataArrayDoesReadEvictedWayReg[DCACHE_ARRAY_PORT_NUM];
-
-    // *** Hack for Synplify...
-    DCacheByteEnablePath dataArrayByteWE_Tmp[DCACHE_ARRAY_PORT_NUM];
-    DCacheLinePath dataArrayInTmp[DCACHE_ARRAY_PORT_NUM];
-    DCacheLinePath dataArrayOutTmp[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
 
     // Tag array signals
     logic tagArrayWE[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
@@ -1674,20 +1669,20 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
 
     generate
         for (genvar way = 0; way < DCACHE_WAY_NUM; way++) begin
-            // Data array instance
-            for (genvar i = 0; i < DCACHE_LINE_BYTE_NUM; i++) begin
-                BlockTrueDualPortRAM #(
-                    .ENTRY_NUM( DCACHE_INDEX_NUM ),
-                    .ENTRY_BIT_SIZE( $bits(BytePath) )
-                    //.PORT_NUM( DCACHE_ARRAY_PORT_NUM )
-                ) dataArray (
-                    .clk( port.clk ),
-                    .we( dataArrayByteWE[i][way] ),
-                    .rwa( dataArrayIndex ),
-                    .wv( dataArrayIn[i] ),
-                    .rv( dataArrayOut[i][way] )
-                );
-            end
+            // Data array instance (per-way, clean 64-bit with byte write enable)
+            BlockTrueDualPortRAM_ByteWE #(
+                .ENTRY_NUM( DCACHE_INDEX_NUM ),
+                .ENTRY_BIT_SIZE( DCACHE_LINE_BIT_WIDTH ),
+                .BYTE_NUM( DCACHE_LINE_BYTE_NUM )
+                //.PORT_NUM( DCACHE_ARRAY_PORT_NUM )
+            ) dataArray (
+                .clk( port.clk ),
+                .we( dataArrayWE[way] ),
+                .byteWE( dataArrayByteWE[way] ),
+                .rwa( dataArrayIndex ),
+                .wv( dataArrayIn ),
+                .rv( dataArrayOut[way] )
+            );
 
             // Dirty array instance
             // The dirty array is synchronized with the data array.
@@ -1778,42 +1773,24 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
         // Data array signals
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             dataArrayIndex[p] = port.dataArrayIndexIn[p];
+            dataArrayIn[p] = port.dataArrayDataIn[p];
             dataArrayDirtyIn[p] = port.dataArrayDirtyIn[p];
             for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
                 dataArrayWE[way][p] = (port.dataArrayWriteWay[p] == way) ? port.dataArrayWE[p] : FALSE;
+                dataArrayByteWE[way][p] = port.dataArrayByteWE_In[p];
             end
         end
-
-        // *** Hack for Synplify...
-        // Signals in an interface must be connected to temporal signals for avoiding
-        // errors outputted by Synplify.
-        dataArrayByteWE_Tmp = port.dataArrayByteWE_In;
-        dataArrayInTmp = port.dataArrayDataIn;
 
 
         // *** Hack for Vivado...
         // Assign temporal signal from tagArray
         tagArrayOut = tagArrayOutTmp;
 
-        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-            for (int i = 0; i < DCACHE_LINE_BYTE_NUM; i++) begin
-                for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
-                    dataArrayByteWE[i][way][p] = dataArrayWE[way][p] && dataArrayByteWE_Tmp[p][i];
-                end
-                for (int b = 0; b < 8; b++) begin
-                    dataArrayIn[i][p][b] = dataArrayInTmp[p][i*8 + b];
-                    for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
-                        dataArrayOutTmp[way][p][i*8 + b] = dataArrayOut[i][way][p][b];
-                    end
-                end
-            end
-        end
-
-        // Way select
+        // Way select and output extraction
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             dataArrayReadWay[p] =
                 dataArrayDoesReadEvictedWayReg[p] ? replArrayResult[p] : dataArrayReadWayReg[p];
-            port.dataArrayDataOut[p] = dataArrayOutTmp[dataArrayReadWay[p]][p];
+            port.dataArrayDataOut[p] = dataArrayOut[dataArrayReadWay[p]][p];
             port.dataArrayDirtyOut[p] = dataArrayDirtyOut[dataArrayReadWay[p]][p];
         end
 
@@ -1837,22 +1814,17 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
         if (port.rst) begin
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                 for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
-                    for (int i = 0; i < DCACHE_LINE_BYTE_NUM; i++) begin
-                        dataArrayByteWE[i][way][p] = FALSE;
-                    end
+                    dataArrayWE[way][p] = FALSE;
+                    dataArrayByteWE[way][p] = '0;
                     tagArrayWE[way][p] = FALSE;
                 end
             end
 
             // Port 0 is used for reset.
-            for (int i = 0; i < DCACHE_LINE_BYTE_NUM; i++) begin
-                for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
-                    dataArrayByteWE[i][way][0] = TRUE;
-                end
-                dataArrayIn[i][0] = 8'hcd;
-            end
+            dataArrayIn[0] = {DCACHE_LINE_BYTE_NUM{8'hcd}};
             for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
                 dataArrayWE[way][0] = TRUE;
+                dataArrayByteWE[way][0] = {DCACHE_LINE_BYTE_NUM{1'b1}};
             end
             dataArrayIndex[0] = rstIndex;
             dataArrayDirtyIn[0] = FALSE;
