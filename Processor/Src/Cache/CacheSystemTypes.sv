@@ -22,14 +22,26 @@ package CacheSystemTypes;
     localparam MSHR_NUM = CONF_DCACHE_MSHR_NUM;                      // The number of MSHR entries.
 
     // Index (row) count and bit width.
-    // FA mode: row count is a direct parameter (supports non-power-of-2).
     // SA mode: row count is 2^INDEX_BIT_WIDTH (must be power of 2).
-`ifdef RSD_USE_FA_DCACHE
+    // FA mode: row count is CONF_DCACHE_FA_ROW_NUM (supports non-power-of-2).
+    // HYB mode: arrays sized by SA (the larger), FA uses a subset of rows.
+`ifdef RSD_USE_HYB_DCACHE
+    // Hybrid: SA dimensions set the physical array size, FA uses a subset.
+    localparam DCACHE_INDEX_BIT_WIDTH = CONF_DCACHE_INDEX_BIT_WIDTH;
+    localparam DCACHE_INDEX_NUM = 1 << DCACHE_INDEX_BIT_WIDTH;
+    localparam DCACHE_FA_ROW_NUM = CONF_DCACHE_FA_ROW_NUM;
+    // FA row count must not exceed SA row count (physical array depth)
+    initial assert (DCACHE_FA_ROW_NUM <= DCACHE_INDEX_NUM)
+        else $fatal("CONF_DCACHE_FA_ROW_NUM (%0d) > DCACHE_INDEX_NUM (%0d)",
+                     DCACHE_FA_ROW_NUM, DCACHE_INDEX_NUM);
+`elsif RSD_USE_FA_DCACHE
     localparam DCACHE_INDEX_NUM = CONF_DCACHE_FA_ROW_NUM;
     localparam DCACHE_INDEX_BIT_WIDTH = (DCACHE_INDEX_NUM > 1) ? $clog2(DCACHE_INDEX_NUM) : 0;
+    localparam DCACHE_FA_ROW_NUM = CONF_DCACHE_FA_ROW_NUM;
 `else
     localparam DCACHE_INDEX_BIT_WIDTH = CONF_DCACHE_INDEX_BIT_WIDTH;
     localparam DCACHE_INDEX_NUM = 1 << DCACHE_INDEX_BIT_WIDTH;
+    localparam DCACHE_FA_ROW_NUM = 0;  // Not used in SA-only mode
 `endif
     // Minimum 1-bit to avoid 0-width type when INDEX_BIT_WIDTH = 0
     localparam DCACHE_INDEX_PATH_WIDTH = (DCACHE_INDEX_BIT_WIDTH > 0) ? DCACHE_INDEX_BIT_WIDTH : 1;
@@ -47,13 +59,23 @@ package CacheSystemTypes;
     typedef logic [DCACHE_LINE_BYTE_NUM-1:0] DCacheByteEnablePath;
 
     // Tag bits
-`ifdef RSD_USE_FA_DCACHE
-    // FA mode: tag = full address minus line offset (no index subtraction)
+    // HYB/FA mode: tag = full address minus line offset (wider, for FA addressing)
+    // SA-only mode: tag = address minus index minus line offset (narrower)
+`ifdef RSD_USE_HYB_DCACHE
+    // Hybrid: use FA-width tag to accommodate both controllers.
+    // SA controller compares only the lower DCACHE_SA_TAG_BIT_WIDTH bits.
     localparam DCACHE_TAG_BIT_WIDTH =
         PHY_ADDR_WIDTH - DCACHE_LINE_BYTE_NUM_BIT_WIDTH;
+    localparam DCACHE_SA_TAG_BIT_WIDTH =
+        PHY_ADDR_WIDTH - DCACHE_INDEX_BIT_WIDTH - DCACHE_LINE_BYTE_NUM_BIT_WIDTH;
+`elsif RSD_USE_FA_DCACHE
+    localparam DCACHE_TAG_BIT_WIDTH =
+        PHY_ADDR_WIDTH - DCACHE_LINE_BYTE_NUM_BIT_WIDTH;
+    localparam DCACHE_SA_TAG_BIT_WIDTH = 0;  // Not used in FA-only mode
 `else
     localparam DCACHE_TAG_BIT_WIDTH =
         PHY_ADDR_WIDTH - DCACHE_INDEX_BIT_WIDTH - DCACHE_LINE_BYTE_NUM_BIT_WIDTH;
+    localparam DCACHE_SA_TAG_BIT_WIDTH = DCACHE_TAG_BIT_WIDTH;
 `endif
     typedef logic [DCACHE_TAG_BIT_WIDTH-1:0] DCacheTagPath;
 
@@ -76,18 +98,22 @@ package CacheSystemTypes;
     localparam DCACHE_TREE_LRU_STATE_BIT_NUM = (DCACHE_WAY_NUM - 1) > 0 ? (DCACHE_WAY_NUM - 1) : 1;
     typedef logic [DCACHE_TREE_LRU_STATE_BIT_NUM-1:0] DCacheTreeLRU_StatePath;
 
+    // FA type definitions — needed for FA-only and HYB modes.
+    // In SA-only mode, these are not defined.
 `ifdef RSD_USE_FA_DCACHE
     // Total FA entries and global entry ID
     localparam FADCACHE_TOTAL_ENTRIES = DCACHE_WAY_NUM * DCACHE_INDEX_NUM;
     localparam FADCACHE_ENTRY_BIT_NUM = (FADCACHE_TOTAL_ENTRIES > 1) ? $clog2(FADCACHE_TOTAL_ENTRIES) : 1;
     typedef logic [FADCACHE_ENTRY_BIT_NUM-1:0] FaDCacheEntryPath;
-
-    // Padded entry count (next power of 2) for tree-LRU sizing.
-    // The tree LRU algorithm needs 2^N leaves; for non-power-of-2 entry
-    // counts, we pad the tree and clamp the eviction result.
     localparam FADCACHE_TOTAL_ENTRIES_POW2 = 1 << FADCACHE_ENTRY_BIT_NUM;
-
-    // Global tree-LRU state (one state for all entries, padded to power-of-2)
+    localparam FADCACHE_GLOBAL_LRU_BIT_NUM = (FADCACHE_TOTAL_ENTRIES_POW2 > 1) ? (FADCACHE_TOTAL_ENTRIES_POW2 - 1) : 1;
+    typedef logic [FADCACHE_GLOBAL_LRU_BIT_NUM-1:0] FaDCacheGlobalLRU_StatePath;
+`elsif RSD_USE_HYB_DCACHE
+    // HYB mode: FA entries = WAY_NUM × FA_ROW_NUM (subset of physical arrays)
+    localparam FADCACHE_TOTAL_ENTRIES = DCACHE_WAY_NUM * DCACHE_FA_ROW_NUM;
+    localparam FADCACHE_ENTRY_BIT_NUM = (FADCACHE_TOTAL_ENTRIES > 1) ? $clog2(FADCACHE_TOTAL_ENTRIES) : 1;
+    typedef logic [FADCACHE_ENTRY_BIT_NUM-1:0] FaDCacheEntryPath;
+    localparam FADCACHE_TOTAL_ENTRIES_POW2 = 1 << FADCACHE_ENTRY_BIT_NUM;
     localparam FADCACHE_GLOBAL_LRU_BIT_NUM = (FADCACHE_TOTAL_ENTRIES_POW2 > 1) ? (FADCACHE_TOTAL_ENTRIES_POW2 - 1) : 1;
     typedef logic [FADCACHE_GLOBAL_LRU_BIT_NUM-1:0] FaDCacheGlobalLRU_StatePath;
 `endif
