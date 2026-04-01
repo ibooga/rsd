@@ -151,6 +151,7 @@ CORE_MODULES = \
 	Cache/FaDCache.sv \
 	Cache/DCacheIF.sv \
 	Cache/FaDCacheIF.sv \
+	Cache/HybDCacheIF.sv \
 	Cache/ICache.sv \
 	Cache/MemoryAccessController.sv \
 	Cache/CacheFlushManager.sv \
