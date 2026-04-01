@@ -339,3 +339,147 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
 
 endmodule : HybDCacheArray
 
+
+`ifdef RSD_USE_HYB_DCACHE
+
+// =========================================================================
+// HybDCache top module (Phase 3, isolated controllers)
+//
+// Strategy: SA and FA controller logic are written inline within this
+// module. The FA controller uses DCACHE_FA_ROW_NUM for search/addressing
+// instead of DCACHE_INDEX_NUM. The shared HybDCacheArray provides the
+// physical SRAM arrays.
+//
+// This is a work-in-progress. The SA controller path is implemented
+// first, with the FA controller path to follow.
+// =========================================================================
+
+module HybDCache(
+    LoadStoreUnitIF.DCache lsu,
+    CacheSystemIF.DCache cacheSystem,
+    ControllerIF.DCache ctrl,
+    RecoveryManagerIF.DCacheMissHandler recovery
+);
+
+    // =========================================================================
+    // Switch controller FSM
+    // =========================================================================
+    typedef enum logic [1:0] {
+        HYB_NORMAL,
+        HYB_FLUSH_WAIT,
+        HYB_FLUSH_ACTIVE,
+        HYB_SWAP
+    } HybSwitchPhase;
+
+    logic activeFA;
+    logic pendingFA;
+    HybSwitchPhase switchPhase;
+
+    // Internal interface for shared arrays
+    HybDCacheIF hybPort(lsu.clk, lsu.rst, lsu.rstStart);
+    assign hybPort.activeFA = activeFA;
+
+    // Shared array
+    HybDCacheArray array(hybPort);
+
+    // TODO: Phase 3 implementation
+    // The following shared and per-controller modules need to be implemented
+    // as isolated logic within this module (or as sub-modules accepting
+    // HybDCacheIF modports):
+    //
+    // SHARED (identical for SA/FA):
+    //   - Cache controller (flush FSM) — 81 lines from DCacheController
+    //   - Memory req arbiter — 34 lines from DCacheMemoryReqPortArbiter
+    //   - Memory req multiplexer — 19 lines from DCacheMemoryReqPortMultiplexer
+    //
+    // SA CONTROLLER PATH:
+    //   - SA arbiter — 68 lines from DCacheArrayPortArbiter
+    //   - SA multiplexer — 248 lines from DCacheArrayPortMultiplexer
+    //   - SA miss handler — 615 lines from DCacheMissHandler
+    //   - SA top-level wiring — 414 lines from DCache top module
+    //
+    // FA CONTROLLER PATH:
+    //   - FA arbiter — 68 lines from FaDCacheArrayPortArbiter
+    //   - FA multiplexer+search — ~600 lines from FaDCacheArrayPortMultiplexer
+    //   - FA miss handler — 705 lines from FaDCacheMissHandler
+    //   - FA top-level wiring — ~450 lines from FaDCache top module
+    //
+    // The FA controller uses DCACHE_FA_ROW_NUM instead of DCACHE_INDEX_NUM
+    // for search row count, addressing, and flush iteration.
+    //
+    // This is a significant implementation task (~2500 lines).
+    // For now, the module compiles but is non-functional.
+
+    // =========================================================================
+    // Switch FSM
+    // =========================================================================
+    always_ff @(posedge lsu.clk) begin
+        if (lsu.rst) begin
+            activeFA <= FALSE;
+            pendingFA <= FALSE;
+            switchPhase <= HYB_NORMAL;
+        end
+        else begin
+            case (switchPhase)
+                HYB_NORMAL: begin
+                    if (cacheSystem.dcacheFA_ModeChanged) begin
+                        pendingFA <= cacheSystem.dcacheFA_Mode;
+                        switchPhase <= HYB_FLUSH_WAIT;
+                    end
+                end
+                HYB_FLUSH_WAIT: begin
+                    if (hybPort.dcFlushing)
+                        switchPhase <= HYB_FLUSH_ACTIVE;
+                end
+                HYB_FLUSH_ACTIVE: begin
+                    if (hybPort.dcFlushComplete)
+                        switchPhase <= HYB_SWAP;
+                end
+                HYB_SWAP: begin
+                    activeFA <= pendingFA;
+                    switchPhase <= HYB_NORMAL;
+                end
+                default: switchPhase <= HYB_NORMAL;
+            endcase
+        end
+    end
+
+    // =========================================================================
+    // CacheFlushManager and memory bus wiring
+    // =========================================================================
+    always_comb begin
+        cacheSystem.dcFlushReqAck = hybPort.dcFlushReqAck;
+        cacheSystem.dcFlushComplete = hybPort.dcFlushComplete;
+        hybPort.dcFlushReq = cacheSystem.dcFlushReq;
+        hybPort.flushComplete = cacheSystem.flushComplete;
+    end
+
+    always_comb begin
+        cacheSystem.dcMemAccessReq.valid = hybPort.memValid;
+        cacheSystem.dcMemAccessReq.we = hybPort.memWE;
+        cacheSystem.dcMemAccessReq.addr = hybPort.memAddr;
+        cacheSystem.dcMemAccessReq.data = hybPort.memData;
+        hybPort.memReqAck = cacheSystem.dcMemAccessReqAck.ack;
+        hybPort.memSerial = cacheSystem.dcMemAccessReqAck.serial;
+        hybPort.memAccessResult = cacheSystem.dcMemAccessResult;
+        hybPort.memWSerial = cacheSystem.dcMemAccessReqAck.wserial;
+        hybPort.memAccessResponse = cacheSystem.dcMemAccessResponse;
+    end
+
+    // fadcacheSearchDone — not applicable to HybDCache (managed internally)
+    always_comb begin
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++)
+            lsu.fadcacheSearchDone[r] = TRUE;
+    end
+
+    // MSHR phase/valid to LSU (for ReplayQueue gating)
+    always_comb begin
+        for (int i = 0; i < MSHR_NUM; i++) begin
+            lsu.mshrPhase[i] = hybPort.mshrPhase[i];
+            lsu.mshrValid[i] = hybPort.mshrValid[i];
+        end
+    end
+
+endmodule : HybDCache
+`endif // RSD_USE_HYB_DCACHE
+
