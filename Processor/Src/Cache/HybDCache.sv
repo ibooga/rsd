@@ -5,6 +5,12 @@
 //
 // Hybrid Data Cache — shared arrays, SA+FA controller mux
 //
+// This entire file is only compiled when RSD_USE_HYB_DCACHE is defined.
+// All FA types (FaDCacheEntryPath, FaDCacheGlobalLRU_StatePath, etc.)
+// are guaranteed to be available under that define.
+//
+
+`ifdef RSD_USE_HYB_DCACHE
 
 `include "BasicMacros.sv"
 
@@ -69,12 +75,10 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
     // =========================================================================
     // FA global tree-LRU (active in FA mode)
     // =========================================================================
-`ifdef RSD_USE_HYB_DCACHE
     FaDCacheGlobalLRU_StatePath globalLRU_State;
     FaDCacheEntryPath globalEvictEntry;
     logic [FADCACHE_TOTAL_ENTRIES-1:0] tagValidBitmap;
     DCacheWayPath faReplResult[DCACHE_ARRAY_PORT_NUM];
-`endif
 
     // Combined eviction way output
     DCacheWayPath replArrayResult[DCACHE_ARRAY_PORT_NUM];
@@ -103,7 +107,6 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         end
     end
 
-`ifdef RSD_USE_HYB_DCACHE
     // FA global LRU register update
     always_ff @(posedge port.clk) begin
         if (port.rst) begin
@@ -156,7 +159,6 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             end
         end
     end
-`endif
 
     // =========================================================================
     // RAM instances
@@ -240,7 +242,6 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         end
 
         // --- FA global LRU ---
-`ifdef RSD_USE_HYB_DCACHE
         if (|(~tagValidBitmap)) begin
             globalEvictEntry = FaFindFirstInvalidEntry(tagValidBitmap);
         end
@@ -251,15 +252,10 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             faReplResult[p] = FaEntryToWay(globalEvictEntry);
         end
-`endif
 
         // --- Select active LRU result ---
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-`ifdef RSD_USE_HYB_DCACHE
             replArrayResult[p] = port.activeFA ? faReplResult[p] : saReplResult[p];
-`else
-            replArrayResult[p] = saReplResult[p];
-`endif
             port.replArrayDataOut[p] = replArrayResult[p];
         end
 
@@ -339,8 +335,6 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
 
 endmodule : HybDCacheArray
 
-
-`ifdef RSD_USE_HYB_DCACHE
 
 // =========================================================================
 // Shared sub-modules for HybDCache (copies of DCache originals,
@@ -478,14 +472,9 @@ module HybDCache(
     HybMemoryReqPortMultiplexer memMux(hybPort);
 
     // TODO: Phase 3 implementation
-    // The following shared and per-controller modules need to be implemented
+    // The following per-controller modules need to be implemented
     // as isolated logic within this module (or as sub-modules accepting
     // HybDCacheIF modports):
-    //
-    // SHARED (identical for SA/FA):
-    //   - Cache controller (flush FSM) — 81 lines from DCacheController
-    //   - Memory req arbiter — 34 lines from DCacheMemoryReqPortArbiter
-    //   - Memory req multiplexer — 19 lines from DCacheMemoryReqPortMultiplexer
     //
     // SA CONTROLLER PATH:
     //   - SA arbiter — 68 lines from DCacheArrayPortArbiter
@@ -576,5 +565,5 @@ module HybDCache(
     end
 
 endmodule : HybDCache
-`endif // RSD_USE_HYB_DCACHE
 
+`endif // RSD_USE_HYB_DCACHE
