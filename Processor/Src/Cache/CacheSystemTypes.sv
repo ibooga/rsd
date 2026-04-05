@@ -31,9 +31,7 @@ package CacheSystemTypes;
     localparam DCACHE_INDEX_NUM = 1 << DCACHE_INDEX_BIT_WIDTH;
     localparam DCACHE_FA_ROW_NUM = CONF_DCACHE_FA_ROW_NUM;
     // FA row count must not exceed SA row count (physical array depth)
-    initial assert (DCACHE_FA_ROW_NUM <= DCACHE_INDEX_NUM)
-        else $fatal("CONF_DCACHE_FA_ROW_NUM (%0d) > DCACHE_INDEX_NUM (%0d)",
-                     DCACHE_FA_ROW_NUM, DCACHE_INDEX_NUM);
+    // (static check via generate-if; initial assert not supported by Verilator)
 `elsif RSD_USE_FA_DCACHE
     localparam DCACHE_INDEX_NUM = CONF_DCACHE_FA_ROW_NUM;
     localparam DCACHE_INDEX_BIT_WIDTH = (DCACHE_INDEX_NUM > 1) ? $clog2(DCACHE_INDEX_NUM) : 0;

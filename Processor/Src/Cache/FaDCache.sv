@@ -173,7 +173,15 @@ FaTreeLRU_CalcWriteEnable(logic weIn, DCacheWayPath way);
     return we;
 endfunction
 
+// Make global LRU functions available for both FA and HYB modes
 `ifdef RSD_USE_FA_DCACHE
+`define _FADCACHE_NEED_GLOBAL_LRU
+`endif
+`ifdef RSD_USE_HYB_DCACHE
+`define _FADCACHE_NEED_GLOBAL_LRU
+`endif
+
+`ifdef _FADCACHE_NEED_GLOBAL_LRU
 // Global entry ID <-> (row, way) conversion
 function automatic DCacheIndexPath FaEntryToRow(FaDCacheEntryPath entry);
     return entry >> DCACHE_WAY_BIT_NUM;
@@ -266,7 +274,8 @@ function automatic FaDCacheEntryPath FaFindFirstInvalidEntry(
     end
     return '0;
 endfunction
-`endif
+`endif // _FADCACHE_NEED_GLOBAL_LRU
+`undef _FADCACHE_NEED_GLOBAL_LRU
 
 //
 // Controller to handle the state of DCache.

@@ -23,6 +23,70 @@ import LoadStoreUnitTypes::*;
 import ActiveListIndexTypes::*;
 
 
+// =========================================================================
+// Address helper functions for HybDCache controllers
+//
+// The standard To*/Fa* functions are broken under HYB mode because
+// DCACHE_TAG_BIT_WIDTH is set to FA width (19 bits), which makes the
+// SA index extraction produce an invalid bit range. These HybSA_/HybFA_
+// functions use the correct geometry for each controller.
+// =========================================================================
+
+// SA controller: extract index from full address
+/* verilator lint_off SELRANGE */
+function automatic DCacheIndexPath HybSA_ToIndexPartFromFullAddr(input PhyAddrPath addr);
+    return addr[DCACHE_INDEX_BIT_WIDTH + DCACHE_LINE_BYTE_NUM_BIT_WIDTH - 1 : DCACHE_LINE_BYTE_NUM_BIT_WIDTH];
+endfunction
+/* verilator lint_on SELRANGE */
+
+// SA controller: extract tag (SA width, zero-extended to DCacheTagPath)
+function automatic DCacheTagPath HybSA_ToTagPartFromFullAddr(input PhyAddrPath addr);
+    DCacheTagPath tag;
+    tag = '0;
+    tag[DCACHE_SA_TAG_BIT_WIDTH-1:0] = addr[PHY_ADDR_WIDTH - 1 : DCACHE_INDEX_BIT_WIDTH + DCACHE_LINE_BYTE_NUM_BIT_WIDTH];
+    return tag;
+endfunction
+
+// SA controller: build full address from index and tag
+function automatic PhyAddrPath HybSA_BuildFullAddr(input DCacheIndexPath index, input DCacheTagPath tag);
+    return {tag[DCACHE_SA_TAG_BIT_WIDTH-1:0], index, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}};
+endfunction
+
+// FA controller: index always 0 (serializes MSHR conflict checks)
+function automatic DCacheIndexPath HybFA_ToIndexPartFromFullAddr(input PhyAddrPath addr);
+    return '0;
+endfunction
+
+// FA controller: tag = full address minus line offset
+function automatic DCacheTagPath HybFA_ToTagPartFromFullAddr(input PhyAddrPath addr);
+    return addr[PHY_ADDR_WIDTH - 1 : PHY_ADDR_WIDTH - DCACHE_TAG_BIT_WIDTH];
+endfunction
+
+// FA controller: build full address from tag (no index in FA address)
+function automatic PhyAddrPath HybFA_BuildFullAddr(input DCacheIndexPath index, input DCacheTagPath tag);
+    return {tag, {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}};
+endfunction
+
+// Line-aligned address (same for both controllers)
+function automatic PhyAddrPath HybToLineAddrFromFullAddr(input PhyAddrPath addr);
+    return {addr[PHY_ADDR_WIDTH-1 : DCACHE_LINE_BYTE_NUM_BIT_WIDTH], {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}};
+endfunction
+
+// Merge stored data and fetched line
+function automatic void HybMergeStoreDataToLine(
+    output DCacheLinePath dstLine,
+    input DCacheLinePath fetchedLine,
+    input DCacheLinePath storedLine,
+    input logic [DCACHE_LINE_BYTE_NUM-1:0] storedDirty
+);
+    for (int i = 0; i < DCACHE_LINE_BYTE_NUM; i++) begin
+        for (int b = 0; b < 8; b++) begin
+            dstLine[i*8 + b] = storedDirty[i] ? storedLine[i*8 + b] : fetchedLine[i*8 + b];
+        end
+    end
+endfunction
+
+
 //
 // --- Shared array module for HybDCache ---
 //
@@ -427,15 +491,1223 @@ endmodule : HybMemoryReqPortMultiplexer
 
 
 // =========================================================================
-// HybDCache top module (Phase 3, isolated controllers)
+// Combined SA/FA controller sub-modules
+// Each module contains both SA and FA logic, selected by port.activeFA.
+// Derived from DCache.sv (SA) and FaDCache.sv (FA).
+// =========================================================================
+
+module HybDCacheArbiter(HybDCacheIF.HybDCacheArbiter port);
+
+    logic req[DCACHE_MUX_PORT_NUM];
+    logic grant[DCACHE_MUX_PORT_NUM];
+
+    DCacheMuxPortIndexPath cacheArrayInSel[DCACHE_ARRAY_PORT_NUM];
+    DCacheArrayPortIndex   cacheArrayOutSel[DCACHE_MUX_PORT_NUM];
+    logic                  cacheArrayInGrant[DCACHE_ARRAY_PORT_NUM];
+
+    always_comb begin
+        for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
+            cacheArrayOutSel[r] = '0;
+            grant[r] = FALSE;
+        end
+
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+            if (port.dcFlushing) begin
+                req[r] = FALSE;
+            end
+            else if (port.activeFA &&
+                     r >= DCACHE_LSU_READ_PORT_NUM &&
+                     (port.pendingSearchActive[r] ||
+                      (port.mshrCacheReq[0] || port.mshrCacheReq[1]))) begin
+                // FA mode: block store port during search or when MSHR needs port
+                req[r] = FALSE;
+            end
+            else begin
+                req[r] = port.lsuCacheReq[r];
+            end
+        end
+        for (int r = 0; r < MSHR_NUM; r++) begin
+            req[r + DCACHE_LSU_PORT_NUM] = port.mshrCacheReq[r];
+        end
+
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            cacheArrayInGrant[p] = FALSE;
+            cacheArrayInSel[p] = '0;
+            // FA mode: skip ports locked by search controller
+            if (port.activeFA && port.searchPortBusy[p])
+                continue;
+            for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
+                if (req[r]) begin
+                    req[r] = FALSE;
+                    grant[r] = TRUE;
+                    cacheArrayInSel[p] = r;
+                    cacheArrayOutSel[r] = p;
+                    cacheArrayInGrant[p] = TRUE;
+                    break;
+                end
+            end
+        end
+
+        port.cacheArrayInSel = cacheArrayInSel;
+        port.cacheArrayInGrant = cacheArrayInGrant;
+        port.cacheArrayOutSel = cacheArrayOutSel;
+
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++)
+            port.lsuCacheGrt[r] = grant[r];
+        for (int r = 0; r < MSHR_NUM; r++)
+            port.mshrCacheGrt[r] = grant[r + DCACHE_LSU_PORT_NUM];
+    end
+
+endmodule : HybDCacheArbiter
+
+
+module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
+
+    DCacheMuxPortIndexPath portIn;
+    DCacheMuxPortIndexPath portInRegTagStg[DCACHE_ARRAY_PORT_NUM];
+    logic                  portInRegGrantTagStg[DCACHE_ARRAY_PORT_NUM];
+
+    DCacheArrayPortIndex portOutRegTagStg[DCACHE_MUX_PORT_NUM];
+    DCacheArrayPortIndex portOutRegDataStg[DCACHE_MUX_PORT_NUM];
+
+    DCachePortMultiplexerIn muxIn[DCACHE_MUX_PORT_NUM];
+    DCachePortMultiplexerIn muxInReg[DCACHE_ARRAY_PORT_NUM];
+
+    DCachePortMultiplexerTagOut muxTagOut[DCACHE_MUX_PORT_NUM];
+    DCachePortMultiplexerDataOut muxDataOut[DCACHE_MUX_PORT_NUM];
+
+    logic tagHit[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+    logic mshrConflict[DCACHE_ARRAY_PORT_NUM];
+
+    logic mshrAddrHit[DCACHE_ARRAY_PORT_NUM];
+    MSHR_IndexPath mshrAddrHitMSHRID[DCACHE_ARRAY_PORT_NUM];
+    logic mshrReadHit[DCACHE_ARRAY_PORT_NUM];
+    DCacheLinePath mshrReadData[DCACHE_ARRAY_PORT_NUM];
+    DCacheLinePath portMSHRData[MSHR_NUM];
+
+    logic           repIsHit[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath   repHitWay[DCACHE_ARRAY_PORT_NUM];
+
+    DCacheTagPath   tagArrayDataOutTmp[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+    logic           tagArrayValidOutTmp[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+    logic           dataArrayDirtyOutTmp[DCACHE_ARRAY_PORT_NUM];
+    DCacheLinePath  dataArrayDataOutTmp[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath   replArrayDataOutTmp[DCACHE_ARRAY_PORT_NUM];
+
+    logic isReplSameIndex[DCACHE_ARRAY_PORT_NUM];
+    logic tagMatch[DCACHE_ARRAY_PORT_NUM];
+    logic indexMatch[DCACHE_ARRAY_PORT_NUM];
+
+    // --- FA sequential search controller ---
+    typedef enum logic [1:0] {
+        SEARCH_IDLE,
+        SEARCH_ACTIVE,
+        SEARCH_DONE
+    } SearchState;
+
+    SearchState searchState[DCACHE_LSU_PORT_NUM];
+    DCacheIndexPath searchRow[DCACHE_LSU_PORT_NUM];
+    DCacheTagPath searchReqTag[DCACHE_LSU_PORT_NUM];
+    logic searchResultHit[DCACHE_LSU_PORT_NUM];
+    DCacheWayPath searchHitWay[DCACHE_LSU_PORT_NUM];
+    DCacheIndexPath searchHitRow[DCACHE_LSU_PORT_NUM];
+    logic searchResultValid[DCACHE_LSU_PORT_NUM];
+    logic searchMissWriteDetected[DCACHE_LSU_PORT_NUM];
+    logic lastRowChecked[DCACHE_LSU_PORT_NUM];
+    logic [6:0] staleCounter[DCACHE_LSU_PORT_NUM];
+    localparam STALE_TIMEOUT = 32;
+    logic searchPortBusy[DCACHE_ARRAY_PORT_NUM];
+    DCacheArrayPortIndex searchArrayPort[DCACHE_LSU_PORT_NUM];
+
+    logic currentReqValid[DCACHE_LSU_PORT_NUM];
+    logic currentReqOrPending[DCACHE_LSU_PORT_NUM];
+    logic searchMissWriteDetectedComb[DCACHE_LSU_PORT_NUM];
+    logic searchPortConflict[DCACHE_LSU_PORT_NUM];
+    logic muxMshrNeedsCachePort;
+
+    DCacheTagPath capturedReqTag[DCACHE_LSU_PORT_NUM];
+    DCacheArrayPortIndex capturedArrayPort[DCACHE_LSU_PORT_NUM];
+
+    // FA perf counters
+    DataPath realLoadHitCount, realLoadMissCount;
+    DataPath realStoreHitCount, realStoreMissCount;
+    DataPath uniqueLoadHitCount, uniqueLoadMissCount;
+    DataPath uniqueStoreHitCount, uniqueStoreMissCount;
+    logic prevGrantTagStg[DCACHE_ARRAY_PORT_NUM];
+
+    always_ff @(posedge port.clk) begin
+        for (int i = 0; i < DCACHE_ARRAY_PORT_NUM; i++) begin
+            if (port.rst) begin
+                portInRegTagStg[i] <= '0;
+                muxInReg[i] <= '0;
+                portInRegGrantTagStg[i] <= FALSE;
+            end
+            else begin
+                portInRegTagStg[i] <= port.cacheArrayInSel[i];
+                muxInReg[i] <= muxIn[ port.cacheArrayInSel[i] ];
+                portInRegGrantTagStg[i] <= port.cacheArrayInGrant[i];
+            end
+        end
+
+        for (int i = 0; i < DCACHE_MUX_PORT_NUM; i++) begin
+            if (port.rst) begin
+                portOutRegTagStg[i] <= '0;
+                portOutRegDataStg[i] <= '0;
+            end
+            else begin
+                portOutRegTagStg[i] <= port.cacheArrayOutSel[i];
+                portOutRegDataStg[i] <= portOutRegTagStg[i];
+            end
+        end
+
+        // FA search FSM (only active when activeFA)
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+            if (port.rst || !port.activeFA) begin
+                searchState[r] <= SEARCH_IDLE;
+                searchRow[r] <= '0;
+                searchReqTag[r] <= '0;
+                searchResultHit[r] <= FALSE;
+                searchResultValid[r] <= FALSE;
+                searchMissWriteDetected[r] <= FALSE;
+                lastRowChecked[r] <= FALSE;
+                searchHitWay[r] <= '0;
+                searchHitRow[r] <= '0;
+                staleCounter[r] <= '0;
+                searchArrayPort[r] <= '0;
+            end
+            else begin
+                case (searchState[r])
+                    SEARCH_IDLE: begin
+                        if (currentReqOrPending[r] && !searchPortConflict[r]
+                            && !(DCACHE_FA_ROW_NUM > 1 && muxMshrNeedsCachePort)) begin
+                            searchState[r] <= SEARCH_ACTIVE;
+                            searchRow[r] <= '0;
+                            searchReqTag[r] <= capturedReqTag[r];
+                            searchResultHit[r] <= FALSE;
+                            searchResultValid[r] <= FALSE;
+                            searchMissWriteDetected[r] <= FALSE;
+                            lastRowChecked[r] <= FALSE;
+                            searchHitWay[r] <= '0;
+                            searchHitRow[r] <= '0;
+                            staleCounter[r] <= '0;
+                            searchArrayPort[r] <= capturedArrayPort[r];
+                        end
+                    end
+                    SEARCH_ACTIVE: begin
+                        if (searchRow[r] > 0) begin
+                            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                                if (tagArrayDataOutTmp[w][searchArrayPort[r]] == searchReqTag[r] &&
+                                    tagArrayValidOutTmp[w][searchArrayPort[r]] &&
+                                    !searchResultHit[r]) begin
+                                    searchResultHit[r] <= TRUE;
+                                    searchHitWay[r] <= w[DCACHE_WAY_BIT_NUM-1:0];
+                                    searchHitRow[r] <= searchRow[r] - 1;
+                                end
+                            end
+                        end
+                        if (DCACHE_FA_ROW_NUM > 1) begin
+                            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                                if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
+                                    muxInReg[p].tagDataIn == searchReqTag[r])
+                                    searchMissWriteDetected[r] <= TRUE;
+                            end
+                        end
+                        if (searchRow[r] == DCACHE_FA_ROW_NUM - 1) begin
+                            searchState[r] <= SEARCH_DONE;
+                            searchResultValid[r] <= TRUE;
+                            if (searchResultHit[r]) begin
+                                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
+                                        muxInReg[p].indexIn == searchHitRow[r] &&
+                                        muxInReg[p].evictWay == searchHitWay[r])
+                                        searchResultValid[r] <= FALSE;
+                                end
+                            end
+                            else if (searchRow[r] > 0) begin
+                                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
+                                        muxInReg[p].indexIn == (searchRow[r] - 1))
+                                        searchResultValid[r] <= FALSE;
+                                end
+                            end
+                            if (searchMissWriteDetected[r] && !searchResultHit[r])
+                                searchResultValid[r] <= FALSE;
+                        end
+                        else begin
+                            searchRow[r] <= searchRow[r] + 1;
+                        end
+                    end
+                    SEARCH_DONE: begin
+                        if (!lastRowChecked[r]) begin
+                            lastRowChecked[r] <= TRUE;
+                            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                                if (tagArrayDataOutTmp[w][searchArrayPort[r]] == searchReqTag[r] &&
+                                    tagArrayValidOutTmp[w][searchArrayPort[r]] &&
+                                    !searchResultHit[r]) begin
+                                    searchResultHit[r] <= TRUE;
+                                    searchHitWay[r] <= w[DCACHE_WAY_BIT_NUM-1:0];
+                                    searchHitRow[r] <= DCacheIndexPath'(DCACHE_FA_ROW_NUM - 1);
+                                end
+                            end
+                            if (!searchResultHit[r]) begin
+                                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
+                                        muxInReg[p].indexIn == DCacheIndexPath'(DCACHE_FA_ROW_NUM - 1))
+                                        searchResultValid[r] <= FALSE;
+                                end
+                            end
+                            else begin
+                                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
+                                        muxInReg[p].indexIn == searchHitRow[r] &&
+                                        muxInReg[p].evictWay == searchHitWay[r])
+                                        searchResultValid[r] <= FALSE;
+                                end
+                            end
+                        end
+                        else begin
+                            if (searchResultHit[r]) begin
+                                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
+                                        muxInReg[p].indexIn == searchHitRow[r] &&
+                                        muxInReg[p].evictWay == searchHitWay[r])
+                                        searchResultValid[r] <= FALSE;
+                                end
+                            end
+                        end
+                        if (DCACHE_FA_ROW_NUM > 1) begin
+                            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                                if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
+                                    muxInReg[p].tagDataIn == searchReqTag[r])
+                                    searchMissWriteDetected[r] <= TRUE;
+                            end
+                            if (searchMissWriteDetected[r] && !searchResultHit[r])
+                                searchResultValid[r] <= FALSE;
+                        end
+
+                        if (currentReqValid[r]) begin
+                            if (searchPortConflict[r]) begin
+                                searchState[r] <= SEARCH_IDLE;
+                            end
+                            else if (DCACHE_FA_ROW_NUM > 1 && muxMshrNeedsCachePort) begin
+                                staleCounter[r] <= '0;
+                            end
+                            else if (DCACHE_FA_ROW_NUM > 1 &&
+                                     searchReqTag[r] != capturedReqTag[r]) begin
+                                staleCounter[r] <= staleCounter[r] + 1;
+                                if (staleCounter[r] >= STALE_TIMEOUT)
+                                    searchState[r] <= SEARCH_IDLE;
+                            end
+                            else begin
+                                if (DCACHE_FA_ROW_NUM <= 1 || lastRowChecked[r]) begin
+                                    searchState[r] <= SEARCH_ACTIVE;
+                                    searchRow[r] <= '0;
+                                    searchReqTag[r] <= capturedReqTag[r];
+                                    searchResultHit[r] <= FALSE;
+                                    searchResultValid[r] <= FALSE;
+                                    searchMissWriteDetected[r] <= FALSE;
+                                    lastRowChecked[r] <= FALSE;
+                                    searchHitWay[r] <= '0;
+                                    searchHitRow[r] <= '0;
+                                    staleCounter[r] <= '0;
+                                    searchArrayPort[r] <= capturedArrayPort[r];
+                                end
+                            end
+                        end
+                        else begin
+                            staleCounter[r] <= staleCounter[r] + 1;
+                            if (staleCounter[r] >= STALE_TIMEOUT)
+                                searchState[r] <= SEARCH_IDLE;
+                        end
+                    end
+                    default: searchState[r] <= SEARCH_IDLE;
+                endcase
+            end
+        end
+
+        // FA perf counters (only when activeFA)
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            if (port.rst)
+                prevGrantTagStg[p] <= FALSE;
+            else
+                prevGrantTagStg[p] <= portInRegGrantTagStg[p];
+        end
+        if (port.rst) begin
+            realLoadHitCount <= '0; realLoadMissCount <= '0;
+            realStoreHitCount <= '0; realStoreMissCount <= '0;
+            uniqueLoadHitCount <= '0; uniqueLoadMissCount <= '0;
+            uniqueStoreHitCount <= '0; uniqueStoreMissCount <= '0;
+        end
+        else if (port.activeFA) begin
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (portInRegGrantTagStg[p] && !prevGrantTagStg[p]) begin
+                    if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
+                        if ((searchState[portInRegTagStg[p]] != SEARCH_DONE) || mshrConflict[p]) begin
+                            // replay — don't count
+                        end
+                        else if (portInRegTagStg[p] < DCACHE_LSU_READ_PORT_NUM) begin
+                            if (searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]])
+                                realLoadHitCount <= realLoadHitCount + 1;
+                            else
+                                realLoadMissCount <= realLoadMissCount + 1;
+                            uniqueLoadHitCount <= uniqueLoadHitCount +
+                                ((searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]]) ? 1 : 0);
+                            uniqueLoadMissCount <= uniqueLoadMissCount +
+                                ((searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]]) ? 0 : 1);
+                        end
+                        else if (portInRegTagStg[p] == DCACHE_LSU_WRITE_PORT_BEGIN) begin
+                            if (searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]])
+                                realStoreHitCount <= realStoreHitCount + 1;
+                            else
+                                realStoreMissCount <= realStoreMissCount + 1;
+                            uniqueStoreHitCount <= uniqueStoreHitCount +
+                                ((searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]]) ? 1 : 0);
+                            uniqueStoreMissCount <= uniqueStoreMissCount +
+                                ((searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]]) ? 0 : 1);
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+
+    always_comb begin
+
+        // Merge inputs
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++)
+            muxIn[r] = port.lsuMuxIn[r];
+        for (int r = 0; r < MSHR_NUM; r++)
+            muxIn[r + DCACHE_LSU_PORT_NUM] = port.mshrCacheMuxIn[r];
+
+        for (int r = 0; r < MSHR_NUM; r++)
+            portMSHRData[r] = port.mshrData[r];
+
+        // FA: detect MSHR needing cache port
+        muxMshrNeedsCachePort = FALSE;
+        if (port.activeFA) begin
+            for (int m = 0; m < MSHR_NUM; m++)
+                if (port.mshrCacheReq[m]) muxMshrNeedsCachePort = TRUE;
+        end
+
+        // --- ADDR stage: tag array inputs ---
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            portIn = port.cacheArrayInSel[p];
+            port.tagArrayWE[p]       = muxIn[ portIn ].tagWE;
+            port.tagArrayWriteWay[p] = muxIn[ portIn ].evictWay;
+            port.tagArrayIndexIn[p]  = muxIn[ portIn ].indexIn;
+            port.tagArrayDataIn[p]   = muxIn[ portIn ].tagDataIn;
+            port.tagArrayValidIn[p]  = muxIn[ portIn ].tagValidIn;
+        end
+
+        // --- FA search: capture request tag and array port ---
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+            capturedReqTag[r] = '0;
+            capturedArrayPort[r] = '0;
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
+                    capturedReqTag[r] = muxInReg[p].tagDataIn;
+                    capturedArrayPort[r] = p[DCACHE_ARRAY_PORT_NUM_BIT_WIDTH-1:0];
+                end
+            end
+            if (port.activeFA && r >= DCACHE_LSU_READ_PORT_NUM &&
+                port.lsuCacheReq[r] && searchState[r] == SEARCH_IDLE) begin
+                capturedReqTag[r] = muxIn[r].tagDataIn;
+                capturedArrayPort[r] = r[DCACHE_ARRAY_PORT_NUM_BIT_WIDTH-1:0];
+            end
+
+            searchPortConflict[r] = FALSE;
+            if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
+                for (int other = 0; other < DCACHE_LSU_PORT_NUM; other++) begin
+                    if (other != r &&
+                        searchState[other] != SEARCH_IDLE &&
+                        searchArrayPort[other] == capturedArrayPort[r])
+                        searchPortConflict[r] = TRUE;
+                end
+            end
+        end
+
+        // FA search: port locking and tag array override
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++)
+            searchPortBusy[p] = FALSE;
+        if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
+            for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+                if (searchState[r] == SEARCH_ACTIVE)
+                    searchPortBusy[searchArrayPort[r]] = TRUE;
+            end
+        end
+        port.searchPortBusy = searchPortBusy;
+
+        if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (searchPortBusy[p]) begin
+                    for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+                        if (searchState[r] == SEARCH_ACTIVE && searchArrayPort[r] == p) begin
+                            port.tagArrayIndexIn[p] = searchRow[r];
+                            port.tagArrayWE[p] = FALSE;
+                        end
+                    end
+                end
+            end
+        end
+
+        // --- TAG stage: hit/miss detection ---
+        tagArrayDataOutTmp = port.tagArrayDataOut;
+        tagArrayValidOutTmp = port.tagArrayValidOut;
+
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            mshrConflict[p] = FALSE;
+            mshrReadHit[p] = FALSE;
+            mshrAddrHit[p] = FALSE;
+            mshrAddrHitMSHRID[p] = '0;
+            mshrReadData[p] = '0;
+            for (int m = 0; m < MSHR_NUM; m++) begin
+                if (port.mshrValid[m]) begin
+                    if (port.activeFA)
+                        indexMatch[p] = (muxInReg[p].indexIn == HybFA_ToIndexPartFromFullAddr(port.mshrAddr[m]));
+                    else
+                        indexMatch[p] = (muxInReg[p].indexIn == HybSA_ToIndexPartFromFullAddr(port.mshrAddr[m]));
+
+                    if (indexMatch[p]) begin
+                        mshrConflict[p] = TRUE;
+                        if (port.activeFA)
+                            tagMatch[p] = (muxInReg[p].tagDataIn == HybFA_ToTagPartFromFullAddr(port.mshrAddr[m]));
+                        else
+                            tagMatch[p] = (muxInReg[p].tagDataIn == HybSA_ToTagPartFromFullAddr(port.mshrAddr[m]));
+
+                        if (tagMatch[p]) begin
+                            if (port.mshrPhase[m] >= MSHR_PHASE_MISS_WRITE_CACHE_REQUEST)
+                                mshrReadHit[p] = TRUE;
+                            mshrAddrHit[p] = TRUE;
+                            mshrAddrHitMSHRID[p] = m;
+                            mshrReadData[p] = portMSHRData[m];
+                        end
+                    end
+                end
+            end
+
+            repHitWay[p] = '0;
+            repIsHit[p] = FALSE;
+            for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                tagHit[way][p] =
+                    (tagArrayDataOutTmp[way][p] == muxInReg[p].tagDataIn) &&
+                    tagArrayValidOutTmp[way][p] &&
+                    !mshrConflict[p];
+                if (tagHit[way][p]) begin
+                    repHitWay[p] = way;
+                    repIsHit[p] = TRUE;
+                end
+            end
+        end
+
+        // FA search state detection
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+            currentReqValid[r] = FALSE;
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (portInRegTagStg[p] == r && portInRegGrantTagStg[p])
+                    currentReqValid[r] = TRUE;
+            end
+            if (port.activeFA && r >= DCACHE_LSU_READ_PORT_NUM &&
+                port.lsuCacheReq[r] && searchState[r] == SEARCH_IDLE)
+                currentReqOrPending[r] = TRUE;
+            else
+                currentReqOrPending[r] = currentReqValid[r];
+
+            port.pendingSearchActive[r] = port.activeFA &&
+                (searchState[r] != SEARCH_DONE);
+        end
+
+        // Combinational searchMissWriteDetected
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+            searchMissWriteDetectedComb[r] = searchMissWriteDetected[r];
+            if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
+                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
+                        muxInReg[p].tagDataIn == searchReqTag[r])
+                        searchMissWriteDetectedComb[r] = TRUE;
+                end
+            end
+        end
+
+        // Tag array outputs with SA/FA selection
+        for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
+            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                muxTagOut[r].tagDataOut[w] = tagArrayDataOutTmp[w][ portOutRegTagStg[r] ];
+                muxTagOut[r].tagValidOut[w] = tagArrayValidOutTmp[w][ portOutRegTagStg[r] ];
+            end
+
+            if (!port.activeFA || r >= DCACHE_LSU_PORT_NUM) begin
+                // SA mode or MSHR port: pass through live result
+                muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
+                muxTagOut[r].mshrConflict = mshrConflict[ portOutRegTagStg[r] ];
+                muxTagOut[r].mshrReadHit = mshrReadHit[ portOutRegTagStg[r] ];
+                muxTagOut[r].mshrAddrHit = mshrAddrHit[ portOutRegTagStg[r] ];
+                muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[ portOutRegTagStg[r] ];
+                muxTagOut[r].mshrReadData = mshrReadData[ portOutRegTagStg[r] ];
+            end
+            else if (searchState[r] == SEARCH_DONE) begin
+                if (DCACHE_FA_ROW_NUM > 1) begin
+                    if (searchReqTag[r] == capturedReqTag[r]) begin
+                        if (searchResultHit[r] && searchResultValid[r] &&
+                            (r >= DCACHE_LSU_READ_PORT_NUM ||
+                             !mshrAddrHit[portOutRegTagStg[r]] ||
+                             mshrReadHit[portOutRegTagStg[r]])) begin
+                            muxTagOut[r].tagHit = TRUE;
+                            muxTagOut[r].mshrConflict = FALSE;
+                        end
+                        else if (searchResultHit[r] && searchResultValid[r]) begin
+                            muxTagOut[r].tagHit = FALSE;
+                            muxTagOut[r].mshrConflict = TRUE;
+                        end
+                        else if (!searchResultHit[r] && searchResultValid[r] &&
+                                 !mshrAddrHit[portOutRegTagStg[r]] &&
+                                 !mshrConflict[portOutRegTagStg[r]] &&
+                                 !searchMissWriteDetectedComb[r] &&
+                                 lastRowChecked[r]) begin
+                            muxTagOut[r].tagHit = FALSE;
+                            muxTagOut[r].mshrConflict = FALSE;
+                        end
+                        else begin
+                            muxTagOut[r].tagHit = FALSE;
+                            muxTagOut[r].mshrConflict = TRUE;
+                        end
+                    end
+                    else begin
+                        muxTagOut[r].tagHit = FALSE;
+                        muxTagOut[r].mshrConflict = TRUE;
+                    end
+                end
+                else begin
+                    // Single-row FA: pass through live result
+                    muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
+                    muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
+                end
+                muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
+                muxTagOut[r].mshrAddrHit = mshrAddrHit[portOutRegTagStg[r]];
+                muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
+                muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
+            end
+            else begin
+                // FA BLOCK: IDLE or ACTIVE — force replay
+                muxTagOut[r].tagHit = FALSE;
+                muxTagOut[r].mshrConflict = TRUE;
+                muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
+                muxTagOut[r].mshrAddrHit = mshrAddrHit[portOutRegTagStg[r]];
+                muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
+                muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
+            end
+        end
+
+        // --- TAG stage: data array inputs ---
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            port.dataArrayDataIn[p]    = muxInReg[p].dataDataIn;
+            port.dataArrayDirtyIn[p]   = muxInReg[p].dataDirtyIn;
+            port.dataArrayWriteWay[p]  = muxInReg[p].tagWE ? muxInReg[p].evictWay : repHitWay[p];
+            port.dataArrayDoesReadEvictedWay[p] = muxInReg[p].isVictimEviction;
+            // During flush, read from evictWay (=flushWay) instead of repHitWay.
+            // Without this, all-ways flush reads way 0 data for every way,
+            // causing wrong dirty data to be written back for ways 1-7.
+            if (muxInReg[p].isFlushReq)
+                port.dataArrayReadWay[p] = muxInReg[p].evictWay;
+            else
+                port.dataArrayReadWay[p] = repHitWay[p];
+            port.dataArrayByteWE_In[p] = muxInReg[p].dataByteWE;
+            port.dataArrayWE[p] =
+                muxInReg[p].dataWE || (muxInReg[p].dataWE_OnTagHit && repIsHit[p]);
+            port.dataArrayIndexIn[p]   = muxInReg[p].indexIn;
+        end
+
+        // FA multi-row: suppress default WE for LSU requests
+        if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+                    if (portInRegTagStg[p] == r && portInRegGrantTagStg[p])
+                        port.dataArrayWE[p] = muxInReg[p].dataWE;
+                end
+            end
+        end
+
+        // FA multi-row: data array override on search hit
+        if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+                    if (searchState[r] == SEARCH_DONE && currentReqValid[r] &&
+                        searchResultHit[r] && searchResultValid[r] &&
+                        (searchReqTag[r] == capturedReqTag[r]) &&
+                        (r >= DCACHE_LSU_READ_PORT_NUM || !mshrAddrHit[p] || mshrReadHit[p]) &&
+                        portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
+                        port.dataArrayIndexIn[p] = searchHitRow[r];
+                        port.dataArrayReadWay[p] = searchHitWay[r];
+                        port.dataArrayWriteWay[p] = searchHitWay[r];
+                        if (muxInReg[p].dataWE_OnTagHit)
+                            port.dataArrayWE[p] = TRUE;
+                    end
+                end
+            end
+        end
+
+        // Replacement info update
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            isReplSameIndex[p] = FALSE;
+            for (int i = 0; i < p; i++) begin
+                if (muxInReg[i].indexIn == muxInReg[p].indexIn)
+                    isReplSameIndex[p] = TRUE;
+            end
+
+            port.replArrayIndexIn[p] = muxInReg[p].indexIn;
+            port.replArrayDataIn[p] = 0;
+            if (isReplSameIndex[p]) begin
+                port.replArrayWE[p] = FALSE;
+            end
+            else begin
+                if (muxInReg[p].tagWE) begin
+                    port.replArrayWE[p] = TRUE;
+                    port.replArrayDataIn[p] = muxInReg[p].evictWay;
+                end
+                else if (muxInReg[p].isVictimEviction) begin
+                    port.replArrayWE[p] = FALSE;
+                end
+                else begin
+                    port.replArrayWE[p] = repIsHit[p];
+                    port.replArrayDataIn[p] = repHitWay[p];
+                end
+            end
+        end
+
+        // FA multi-row: suppress default LRU updates for LSU requests
+        if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+                    if (portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
+                        if (!muxInReg[p].tagWE && !muxInReg[p].isVictimEviction)
+                            port.replArrayWE[p] = FALSE;
+                    end
+                end
+            end
+        end
+
+        // FA multi-row: LRU override on search hit
+        if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+                    if (searchState[r] == SEARCH_DONE && currentReqValid[r] &&
+                        searchResultHit[r] && searchResultValid[r] &&
+                        (searchReqTag[r] == capturedReqTag[r]) &&
+                        (r >= DCACHE_LSU_READ_PORT_NUM || !mshrAddrHit[p] || mshrReadHit[p]) &&
+                        portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
+                        port.replArrayWE[p] = TRUE;
+                        port.replArrayIndexIn[p] = searchHitRow[r];
+                        port.replArrayDataIn[p] = searchHitWay[r];
+                    end
+                end
+            end
+        end
+
+        // --- DATA stage: data array outputs ---
+        dataArrayDataOutTmp = port.dataArrayDataOut;
+        dataArrayDirtyOutTmp = port.dataArrayDirtyOut;
+        replArrayDataOutTmp = port.replArrayDataOut;
+        for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
+            muxDataOut[r].dataDataOut = dataArrayDataOutTmp[ portOutRegDataStg[r] ];
+            muxDataOut[r].dataDirtyOut = dataArrayDirtyOutTmp[ portOutRegDataStg[r] ];
+            muxDataOut[r].replDataOut = replArrayDataOutTmp[ portOutRegDataStg[r] ];
+        end
+
+        // Export FA perf counters
+        port.realLoadHitCount = realLoadHitCount;
+        port.realLoadMissCount = realLoadMissCount;
+        port.realStoreHitCount = realStoreHitCount;
+        port.realStoreMissCount = realStoreMissCount;
+        port.uniqueLoadHitCount = uniqueLoadHitCount;
+        port.uniqueLoadMissCount = uniqueLoadMissCount;
+        port.uniqueStoreHitCount = uniqueStoreHitCount;
+        port.uniqueStoreMissCount = uniqueStoreMissCount;
+    end
+
+    // Output to each port
+    always_comb begin
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+            port.lsuMuxTagOut[r] = muxTagOut[r];
+            port.lsuMuxDataOut[r] = muxDataOut[r];
+        end
+        for (int r = 0; r < MSHR_NUM; r++) begin
+            port.mshrCacheMuxTagOut[r] = muxTagOut[r + DCACHE_LSU_PORT_NUM];
+            port.mshrCacheMuxDataOut[r] = muxDataOut[r + DCACHE_LSU_PORT_NUM];
+        end
+    end
+
+endmodule : HybDCacheMux
+
+
+module HybDCacheMissHandler(
+    HybDCacheIF.HybDCacheMissHandler port,
+    RecoveryManagerIF.DCacheMissHandler recovery
+);
+
+    MissStatusHandlingRegister nextMSHR[MSHR_NUM];
+    MissStatusHandlingRegister mshr[MSHR_NUM];
+    logic flushMSHR_Entry[MSHR_NUM];
+    logic flushMSHR_Allocation[MSHR_NUM];
+
+    logic portIsAllocatedByStore[MSHR_NUM];
+    DCacheLinePath mergedLine[MSHR_NUM];
+
+    logic mshrFlushComplete[MSHR_NUM];
+
+`ifndef RSD_SYNTHESIS
+    initial begin
+        for (int i = 0; i < MSHR_NUM; i++)
+            mshr[i] = '0;
+    end
+`endif
+
+    always_ff@(posedge port.clk) begin
+        if (port.rst) begin
+            for (int i = 0; i < MSHR_NUM; i++) begin
+                mshr[i].valid <= FALSE;
+                mshr[i].phase <= MSHR_PHASE_INVALID;
+                mshr[i].canBeInvalid <= FALSE;
+                mshr[i].isAllocatorLoadFlushed <= FALSE;
+                mshr[i].isAllocatedByStore <= FALSE;
+            end
+        end
+        else begin
+            mshr <= nextMSHR;
+        end
+    end
+
+    always_comb begin
+        for (int i = 0; i < MSHR_NUM; i++) begin
+            port.mshrPhase[i] = mshr[i].phase;
+            port.mshrData[i] = mshr[i].line;
+            port.mshrValid[i] = mshr[i].valid;
+            port.mshrAddr[i] = mshr[i].newAddr;
+        end
+        port.mshrFlushComplete = mshrFlushComplete[0];
+    end
+
+    DCacheLinePath portStoredLineData;
+    logic [DCACHE_LINE_BYTE_NUM-1:0] portStoredLineByteWE;
+    always_comb begin
+        portStoredLineData = port.storedLineData;
+        portStoredLineByteWE = port.storedLineByteWE;
+    end
+
+    always_comb begin
+
+        for (int i = 0; i < MSHR_NUM; i++)
+            portIsAllocatedByStore[i] = port.isAllocatedByStore[i];
+
+        for (int i = 0; i < MSHR_NUM; i++) begin
+            nextMSHR[i] = mshr[i];
+
+            if (port.mshrCanBeInvalidDirect[i])
+                nextMSHR[i].canBeInvalid = TRUE;
+
+            flushMSHR_Allocation[i] = SelectiveFlushDetector(
+                recovery.toRecoveryPhase, recovery.flushRangeHeadPtr,
+                recovery.flushRangeTailPtr, recovery.flushAllInsns,
+                port.initMSHR_ActiveListPtr[i]);
+            flushMSHR_Entry[i] = SelectiveFlushDetector(
+                recovery.toRecoveryPhase, recovery.flushRangeHeadPtr,
+                recovery.flushRangeTailPtr, recovery.flushAllInsns,
+                mshr[i].activeListPtr);
+            if (flushMSHR_Entry[i] && !mshr[i].isAllocatedByStore) begin
+                nextMSHR[i].isAllocatorLoadFlushed = TRUE;
+                nextMSHR[i].canBeInvalid = TRUE;
+            end
+
+            // SA/FA addressing: index and tag from address
+            if (port.activeFA) begin
+                port.mshrCacheMuxIn[i].indexIn = mshr[i].evictRow;
+                port.mshrCacheMuxIn[i].tagDataIn = HybFA_ToTagPartFromFullAddr(mshr[i].newAddr);
+            end
+            else begin
+                port.mshrCacheMuxIn[i].indexIn = HybSA_ToIndexPartFromFullAddr(mshr[i].newAddr);
+                port.mshrCacheMuxIn[i].tagDataIn = HybSA_ToTagPartFromFullAddr(mshr[i].newAddr);
+            end
+            port.mshrCacheMuxIn[i].dataDataIn = mshr[i].line;
+            port.mshrCacheMuxIn[i].dataByteWE = {DCACHE_LINE_BYTE_NUM{1'b1}};
+            port.mshrCacheMuxIn[i].tagValidIn = TRUE;
+
+            port.mshrCacheReq[i] = FALSE;
+            port.mshrCacheMuxIn[i].tagWE = FALSE;
+            port.mshrCacheMuxIn[i].dataWE = FALSE;
+            port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
+            port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
+            port.mshrCacheMuxIn[i].evictWay = mshr[i].evictWay;
+            port.mshrCacheMuxIn[i].isVictimEviction = FALSE;
+            port.mshrCacheMuxIn[i].isFlushReq = FALSE;
+
+            port.mshrMemReq[i] = FALSE;
+            port.mshrMemMuxIn[i].data = mshr[i].line;
+            port.mshrMemMuxIn[i].we = FALSE;
+            port.mshrMemMuxIn[i].addr = mshr[i].victimAddr;
+
+            mshrFlushComplete[i] = FALSE;
+            mergedLine[i] = '0;
+
+            case(mshr[i].phase)
+                default: begin
+                    if (port.initMSHR[i] && !flushMSHR_Allocation[i]) begin
+                        nextMSHR[i].valid = TRUE;
+                        nextMSHR[i].newAddr = port.initMSHR_Addr[i];
+                        nextMSHR[i].newValid = FALSE;
+                        nextMSHR[i].victimValid = FALSE;
+                        nextMSHR[i].victimDirty = FALSE;
+                        nextMSHR[i].victimReceived = FALSE;
+                        nextMSHR[i].memSerial = '0;
+                        nextMSHR[i].memWSerial = '0;
+                        nextMSHR[i].canBeInvalid = FALSE;
+                        nextMSHR[i].isAllocatorLoadFlushed = FALSE;
+                        nextMSHR[i].isAllocatedByStore = portIsAllocatedByStore[i];
+                        nextMSHR[i].isUncachable = port.isUncachable[i];
+                        if (port.activeFA) begin
+                            nextMSHR[i].evictWay = FaEntryToWay(port.globalLRU_EvictEntry);
+                            nextMSHR[i].evictRow = FaEntryToRow(port.globalLRU_EvictEntry);
+                        end
+                        else begin
+                            nextMSHR[i].evictWay = '0;
+                            nextMSHR[i].evictRow = '0;
+                        end
+                        nextMSHR[i].flushIndex = '0;
+                        nextMSHR[i].flushWay = '0;
+
+                        if (port.isUncachable[i])
+                            nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_REQUEST;
+                        else
+                            nextMSHR[i].phase = MSHR_PHASE_VICTIM_REQUEST;
+                        nextMSHR[i].activeListPtr = port.initMSHR_ActiveListPtr[i];
+                    end
+                    else if (port.dcFlushing && (i == 0)) begin
+                        nextMSHR[i].valid = TRUE;
+                        nextMSHR[i].newAddr = '0;
+                        nextMSHR[i].newValid = FALSE;
+                        nextMSHR[i].victimValid = FALSE;
+                        nextMSHR[i].victimDirty = FALSE;
+                        nextMSHR[i].victimReceived = FALSE;
+                        nextMSHR[i].memSerial = '0;
+                        nextMSHR[i].memWSerial = '0;
+                        nextMSHR[i].canBeInvalid = FALSE;
+                        nextMSHR[i].isAllocatorLoadFlushed = FALSE;
+                        nextMSHR[i].isAllocatedByStore = FALSE;
+                        nextMSHR[i].isUncachable = FALSE;
+                        nextMSHR[i].flushIndex = '0;
+                        nextMSHR[i].flushWay = '0;
+                        nextMSHR[i].line = '0;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_REQEUST;
+                        nextMSHR[i].activeListPtr = port.initMSHR_ActiveListPtr[i];
+                    end
+                end
+
+                // --- Flush states ---
+                MSHR_PHASE_FLUSH_VICTIM_REQEUST: begin
+                    port.mshrCacheReq[i] = TRUE;
+                    port.mshrCacheMuxIn[i].indexIn = mshr[i].flushIndex;
+                    port.mshrCacheMuxIn[i].tagValidIn = FALSE;
+                    port.mshrCacheMuxIn[i].tagWE = TRUE;
+                    port.mshrCacheMuxIn[i].dataWE = TRUE;
+                    port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
+                    port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
+                    port.mshrCacheMuxIn[i].isFlushReq = TRUE;
+                    // Always target specific flushWay (all-ways iteration)
+                    port.mshrCacheMuxIn[i].evictWay = mshr[i].flushWay;
+                    nextMSHR[i].phase =
+                        port.mshrCacheGrt[i] ?
+                        MSHR_PHASE_FLUSH_VICTIM_RECEIVE_TAG : MSHR_PHASE_FLUSH_VICTIM_REQEUST;
+                end
+
+                MSHR_PHASE_FLUSH_VICTIM_RECEIVE_TAG: begin
+                    // Check specific flushWay (all-ways iteration)
+                    if (port.mshrCacheMuxTagOut[i].tagValidOut[mshr[i].flushWay]) begin
+                        if (port.activeFA)
+                            nextMSHR[i].victimAddr =
+                                HybFA_BuildFullAddr(
+                                    mshr[i].flushIndex,
+                                    port.mshrCacheMuxTagOut[i].tagDataOut[mshr[i].flushWay]);
+                        else
+                            nextMSHR[i].victimAddr =
+                                HybSA_BuildFullAddr(
+                                    mshr[i].flushIndex,
+                                    port.mshrCacheMuxTagOut[i].tagDataOut[mshr[i].flushWay]);
+                        nextMSHR[i].victimValid = TRUE;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_RECEIVE_DATA;
+                    end
+                    else begin
+                        nextMSHR[i].victimValid = FALSE;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                    end
+                end
+
+                MSHR_PHASE_FLUSH_VICTIM_RECEIVE_DATA: begin
+                    nextMSHR[i].victimReceived = TRUE;
+                    nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
+                    nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
+                    if (nextMSHR[i].victimDirty)
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM;
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                end
+
+                MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM: begin
+                    port.mshrMemReq[i] = TRUE;
+                    port.mshrMemMuxIn[i].we = TRUE;
+                    port.mshrMemMuxIn[i].addr = mshr[i].victimAddr;
+                    if (port.mshrMemGrt[i] && port.mshrMemMuxOut[i].ack) begin
+                        nextMSHR[i].memWSerial = port.mshrMemMuxOut[i].wserial;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_WRITE_COMPLETE;
+                    end
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM;
+                end
+
+                MSHR_PHASE_FLUSH_VICTIM_WRITE_COMPLETE: begin
+                    port.mshrMemReq[i] = FALSE;
+                    if (mshr[i].victimValid && mshr[i].victimDirty &&
+                        !(port.memAccessResponse.valid &&
+                          mshr[i].memWSerial == port.memAccessResponse.serial))
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_WRITE_COMPLETE;
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                end
+
+                MSHR_PHASE_FLUSH_CHECK: begin
+                    // Always iterate all ways × all rows for complete flush.
+                    // This ensures all valid bits are cleared during mode
+                    // switches (SA flush with way-0-only would leave stale
+                    // entries in ways 1-7 visible to FA mode).
+                    if (mshr[i].flushWay == DCACHE_WAY_NUM - 1) begin
+                        nextMSHR[i].flushWay = '0;
+                        if (&(mshr[i].flushIndex)) begin
+                            nextMSHR[i].flushIndex = '0;
+                            mshrFlushComplete[i] = TRUE;
+                        end
+                        else begin
+                            nextMSHR[i].flushIndex = mshr[i].flushIndex + 1;
+                        end
+                    end
+                    else begin
+                        nextMSHR[i].flushWay = mshr[i].flushWay + 1;
+                    end
+
+                    nextMSHR[i].victimValid = FALSE;
+                    nextMSHR[i].victimDirty = FALSE;
+                    nextMSHR[i].victimReceived = FALSE;
+                    nextMSHR[i].memSerial = '0;
+                    nextMSHR[i].memWSerial = '0;
+                    nextMSHR[i].line = '0;
+
+                    if (mshrFlushComplete[i]) begin
+                        nextMSHR[i].phase = MSHR_PHASE_INVALID;
+                        nextMSHR[i].valid = FALSE;
+                    end
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_REQEUST;
+                end
+
+                // --- Miss handling states ---
+                MSHR_PHASE_VICTIM_REQUEST: begin
+                    port.mshrCacheReq[i] = TRUE;
+                    port.mshrCacheMuxIn[i].tagWE = FALSE;
+                    port.mshrCacheMuxIn[i].dataWE = FALSE;
+                    port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
+                    port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
+                    port.mshrCacheMuxIn[i].isVictimEviction = TRUE;
+                    if (port.mshrCacheGrt[i])
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_RECEIVE_TAG;
+                    else if (mshr[i].isAllocatorLoadFlushed)
+                        nextMSHR[i].phase = MSHR_PHASE_MISS_HANDLING_COMPLETE;
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_REQUEST;
+                end
+
+                MSHR_PHASE_VICTIM_RECEIVE_TAG: begin
+                    nextMSHR[i].tagDataOut = port.mshrCacheMuxTagOut[i].tagDataOut;
+                    nextMSHR[i].tagValidOut = port.mshrCacheMuxTagOut[i].tagValidOut;
+                    nextMSHR[i].phase = MSHR_PHASE_VICTIM_RECEIVE_DATA;
+                end
+
+                MSHR_PHASE_VICTIM_RECEIVE_DATA: begin
+                    if (port.activeFA) begin
+                        // FA: evictWay/evictRow pre-computed from global LRU at allocation
+                        if (mshr[i].tagValidOut[mshr[i].evictWay]) begin
+                            nextMSHR[i].victimAddr =
+                                HybFA_BuildFullAddr(
+                                    mshr[i].evictRow,
+                                    mshr[i].tagDataOut[mshr[i].evictWay]);
+                            nextMSHR[i].victimValid = TRUE;
+                        end
+                        else begin
+                            nextMSHR[i].victimValid = FALSE;
+                        end
+                    end
+                    else begin
+                        // SA: evict way from per-set LRU
+                        nextMSHR[i].evictWay = port.mshrCacheMuxDataOut[i].replDataOut;
+                        if (mshr[i].tagValidOut[nextMSHR[i].evictWay]) begin
+                            nextMSHR[i].victimAddr =
+                                HybSA_BuildFullAddr(
+                                    HybSA_ToIndexPartFromFullAddr(mshr[i].newAddr),
+                                    mshr[i].tagDataOut[nextMSHR[i].evictWay]);
+                            nextMSHR[i].victimValid = TRUE;
+                        end
+                        else begin
+                            nextMSHR[i].victimValid = FALSE;
+                        end
+                    end
+
+                    nextMSHR[i].victimReceived = TRUE;
+                    nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
+                    nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
+
+                    if (nextMSHR[i].victimValid && nextMSHR[i].victimDirty)
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_WRITE_TO_MEM;
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_REQUEST;
+                end
+
+                MSHR_PHASE_VICTIM_WRITE_TO_MEM: begin
+                    port.mshrMemReq[i] = TRUE;
+                    port.mshrMemMuxIn[i].we = TRUE;
+                    port.mshrMemMuxIn[i].addr = mshr[i].victimAddr;
+                    if (port.mshrMemGrt[i] && port.mshrMemMuxOut[i].ack) begin
+                        nextMSHR[i].memWSerial = port.mshrMemMuxOut[i].wserial;
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_WRITE_COMPLETE;
+                    end
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_WRITE_TO_MEM;
+                end
+
+                MSHR_PHASE_VICTIM_WRITE_COMPLETE: begin
+                    port.mshrMemReq[i] = FALSE;
+                    if (mshr[i].victimValid && mshr[i].victimDirty &&
+                        !(port.memAccessResponse.valid &&
+                          mshr[i].memWSerial == port.memAccessResponse.serial))
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_WRITE_COMPLETE;
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_REQUEST;
+                end
+
+                MSHR_PHASE_MISS_READ_MEM_REQUEST: begin
+                    if (TRUE) begin
+                        nextMSHR[i].victimValid = FALSE;
+                        port.mshrMemReq[i] = TRUE;
+                        port.mshrMemMuxIn[i].we = FALSE;
+                        port.mshrMemMuxIn[i].addr = HybToLineAddrFromFullAddr(mshr[i].newAddr);
+                        if (port.mshrMemGrt[i] && port.mshrMemMuxOut[i].ack) begin
+                            nextMSHR[i].memSerial = port.mshrMemMuxOut[i].serial;
+                            nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_RECEIVE;
+                        end
+                        else
+                            nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_REQUEST;
+                    end
+                end
+
+                MSHR_PHASE_MISS_READ_MEM_RECEIVE: begin
+                    if (!(port.memAccessResult.valid &&
+                          mshr[i].memSerial == port.memAccessResult.serial))
+                        nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_RECEIVE;
+                    else begin
+                        nextMSHR[i].line = port.memAccessResult.data;
+                        nextMSHR[i].newValid = TRUE;
+                        if (mshr[i].isAllocatedByStore)
+                            nextMSHR[i].phase = MSHR_PHASE_MISS_MERGE_STORE_DATA;
+                        else if (mshr[i].isUncachable)
+                            nextMSHR[i].phase = MSHR_PHASE_MISS_HANDLING_COMPLETE;
+                        else
+                            nextMSHR[i].phase = MSHR_PHASE_MISS_WRITE_CACHE_REQUEST;
+                    end
+                end
+
+                MSHR_PHASE_MISS_MERGE_STORE_DATA: begin
+                    HybMergeStoreDataToLine(mergedLine[i], mshr[i].line,
+                        portStoredLineData, portStoredLineByteWE);
+                    nextMSHR[i].line = mergedLine[i];
+                    if (mshr[i].isUncachable)
+                        nextMSHR[i].phase = MSHR_PHASE_UNCACHABLE_WRITE_TO_MEM;
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_MISS_WRITE_CACHE_REQUEST;
+                end
+
+                MSHR_PHASE_UNCACHABLE_WRITE_TO_MEM: begin
+                    port.mshrMemReq[i] = TRUE;
+                    port.mshrMemMuxIn[i].we = TRUE;
+                    port.mshrMemMuxIn[i].addr = HybToLineAddrFromFullAddr(mshr[i].newAddr);
+                    if (port.mshrMemGrt[i] && port.mshrMemMuxOut[i].ack) begin
+                        nextMSHR[i].memWSerial = port.mshrMemMuxOut[i].wserial;
+                        nextMSHR[i].phase = MSHR_PHASE_UNCACHABLE_WRITE_COMPLETE;
+                    end
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_UNCACHABLE_WRITE_TO_MEM;
+                end
+
+                MSHR_PHASE_UNCACHABLE_WRITE_COMPLETE: begin
+                    port.mshrMemReq[i] = FALSE;
+                    if (mshr[i].newValid &&
+                        !(port.memAccessResponse.valid &&
+                          mshr[i].memWSerial == port.memAccessResponse.serial))
+                        nextMSHR[i].phase = MSHR_PHASE_UNCACHABLE_WRITE_COMPLETE;
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_MISS_HANDLING_COMPLETE;
+                end
+
+                MSHR_PHASE_MISS_WRITE_CACHE_REQUEST: begin
+                    port.mshrCacheReq[i] = TRUE;
+                    port.mshrCacheMuxIn[i].tagWE = TRUE;
+                    port.mshrCacheMuxIn[i].dataWE = TRUE;
+                    port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
+                    port.mshrCacheMuxIn[i].dataDirtyIn = mshr[i].isAllocatedByStore;
+                    port.mshrCacheMuxIn[i].evictWay = mshr[i].evictWay;
+                    if (port.mshrCacheGrt[i])
+                        nextMSHR[i].phase = MSHR_PHASE_MISS_HANDLING_COMPLETE;
+                    else if (mshr[i].isAllocatorLoadFlushed)
+                        nextMSHR[i].phase = MSHR_PHASE_MISS_HANDLING_COMPLETE;
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_MISS_WRITE_CACHE_REQUEST;
+                end
+
+                MSHR_PHASE_MISS_HANDLING_COMPLETE: begin
+                    if (mshr[i].canBeInvalid || mshr[i].isAllocatedByStore) begin
+                        nextMSHR[i].phase = MSHR_PHASE_INVALID;
+                        nextMSHR[i].valid = FALSE;
+                    end
+                end
+            endcase
+        end
+    end
+
+`ifdef RSD_FUNCTIONAL_SIMULATION
+    localparam MSHR_DEADLOCK_DETECT_CYCLES = 500;
+    integer cycles[MSHR_NUM];
+    always_ff @(posedge port.clk) begin
+        for (int i = 0; i < MSHR_NUM; i++) begin
+            if (port.rst || !mshr[i].valid)
+                cycles[i] <= 0;
+            else
+                cycles[i] <= cycles[i] + 1;
+        end
+    end
+
+    generate
+        for (genvar i = 0; i < MSHR_NUM; i++) begin
+            `RSD_ASSERT_CLK(
+                port.clk,
+                !(cycles[i] > MSHR_DEADLOCK_DETECT_CYCLES),
+                "MSHR deadlock detected (SA)"
+            );
+        end
+    endgenerate
+`endif
+
+endmodule : HybDCacheMissHandler
+
+
+// =========================================================================
+// HybDCache top module (Phase 3, combined SA/FA controllers)
 //
-// Strategy: SA and FA controller logic are written inline within this
-// module. The FA controller uses DCACHE_FA_ROW_NUM for search/addressing
-// instead of DCACHE_INDEX_NUM. The shared HybDCacheArray provides the
-// physical SRAM arrays.
-//
-// This is a work-in-progress. The SA controller path is implemented
-// first, with the FA controller path to follow.
+// Combined SA/FA sub-modules select behavior via activeFA signal.
+// The FA controller uses DCACHE_FA_ROW_NUM for search/addressing.
+// The shared HybDCacheArray provides the physical SRAM arrays.
 // =========================================================================
 
 module HybDCache(
@@ -444,6 +1716,7 @@ module HybDCache(
     ControllerIF.DCache ctrl,
     RecoveryManagerIF.DCacheMissHandler recovery
 );
+    // dcacheFA_Mode_in assigned in the CacheFlushManager always_comb block
 
     // =========================================================================
     // Switch controller FSM
@@ -458,6 +1731,7 @@ module HybDCache(
     logic activeFA;
     logic pendingFA;
     HybSwitchPhase switchPhase;
+    logic prevFA_Mode;
 
     // Internal interface for shared arrays
     HybDCacheIF hybPort(lsu.clk, lsu.rst, lsu.rstStart);
@@ -471,42 +1745,333 @@ module HybDCache(
     HybMemoryReqPortArbiter memArbiter(hybPort);
     HybMemoryReqPortMultiplexer memMux(hybPort);
 
-    // TODO: Phase 3 implementation
-    // The following per-controller modules need to be implemented
-    // as isolated logic within this module (or as sub-modules accepting
-    // HybDCacheIF modports):
-    //
-    // SA CONTROLLER PATH:
-    //   - SA arbiter — 68 lines from DCacheArrayPortArbiter
-    //   - SA multiplexer — 248 lines from DCacheArrayPortMultiplexer
-    //   - SA miss handler — 615 lines from DCacheMissHandler
-    //   - SA top-level wiring — 414 lines from DCache top module
-    //
-    // FA CONTROLLER PATH:
-    //   - FA arbiter — 68 lines from FaDCacheArrayPortArbiter
-    //   - FA multiplexer+search — ~600 lines from FaDCacheArrayPortMultiplexer
-    //   - FA miss handler — 705 lines from FaDCacheMissHandler
-    //   - FA top-level wiring — ~450 lines from FaDCache top module
-    //
-    // The FA controller uses DCACHE_FA_ROW_NUM instead of DCACHE_INDEX_NUM
-    // for search row count, addressing, and flush iteration.
-    //
-    // This is a significant implementation task (~2500 lines).
-    // For now, the module compiles but is non-functional.
+    // Combined SA/FA controller sub-modules (select on activeFA)
+    HybDCacheArbiter arbiter(hybPort);
+    HybDCacheMux mux(hybPort);
+    HybDCacheMissHandler missHandler(hybPort, recovery);
+
+
+    // =========================================================================
+    // SA top-level wiring (derived from DCache top module)
+    // =========================================================================
+    logic hit[DCACHE_LSU_PORT_NUM];
+    logic missReq[DCACHE_LSU_PORT_NUM];
+    PhyAddrPath missAddr[DCACHE_LSU_PORT_NUM];
+    logic missIsUncachable[DCACHE_LSU_PORT_NUM];
+    ActiveListIndexPath missActiveListPtr[DCACHE_LSU_PORT_NUM];
+
+    DCacheLinePath storedLineData;
+    logic [DCACHE_LINE_BYTE_NUM-1:0] storedLineByteWE;
+
+    PhyAddrPath dcReadAddrRegTagStg[DCACHE_LSU_READ_PORT_NUM];
+    PhyAddrPath dcReadAddrRegDataStg[DCACHE_LSU_READ_PORT_NUM];
+    logic dcReadReqReg[DCACHE_LSU_READ_PORT_NUM];
+    logic lsuCacheGrtReg[DCACHE_LSU_PORT_NUM];
+    logic dcReadUncachableReg[DCACHE_LSU_READ_PORT_NUM];
+    ActiveListIndexPath dcReadActiveListPtrReg[DCACHE_LSU_READ_PORT_NUM];
+
+    logic dcWriteReqReg;
+    PhyAddrPath dcWriteAddrReg;
+    logic dcWriteUncachableReg;
+
+    logic lsuLoadHasAllocatedMSHR[DCACHE_LSU_READ_PORT_NUM];
+    MSHR_IndexPath lsuLoadMSHRID[DCACHE_LSU_READ_PORT_NUM];
+    logic lsuStoreHasAllocatedMSHR[DCACHE_LSU_WRITE_PORT_NUM];
+    MSHR_IndexPath lsuStoreMSHRID[DCACHE_LSU_WRITE_PORT_NUM];
+
+    logic lsuMSHRAddrHit[DCACHE_LSU_READ_PORT_NUM];
+    MSHR_IndexPath lsuMSHRAddrHitMSHRID[DCACHE_LSU_READ_PORT_NUM];
+    logic lsuMSHRReadHit[DCACHE_LSU_READ_PORT_NUM];
+    DCacheLinePath lsuMSHRReadData[DCACHE_LSU_READ_PORT_NUM];
+
+    logic lsuMakeMSHRCanBeInvalidDirect[MSHR_NUM];
+    logic mshrConflict[DCACHE_LSU_PORT_NUM];
+
+    logic portInitMSHR[MSHR_NUM];
+    PhyAddrPath portInitMSHR_Addr[MSHR_NUM];
+    ActiveListIndexPath portInitMSHR_ActiveListPtr[MSHR_NUM];
+    logic portIsAllocatedByStore[MSHR_NUM];
+    logic portIsUncachable[MSHR_NUM];
+
+`ifndef RSD_SYNTHESIS
+    `ifndef RSD_VIVADO_SIMULATION
+        initial begin
+            for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+                dcReadAddrRegTagStg[i] = '0;
+                dcReadAddrRegDataStg[i] = '0;
+                dcReadUncachableReg[i] = '0;
+                dcReadActiveListPtrReg[i] = '0;
+            end
+            dcWriteAddrReg = '0;
+            dcWriteUncachableReg = '0;
+        end
+    `endif
+`endif
+
+    // Pipeline registers
+    always_ff @(posedge lsu.clk) begin
+        if (lsu.rst) begin
+            for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++)
+                dcReadReqReg[i] <= FALSE;
+            for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++)
+                lsuCacheGrtReg[i] <= FALSE;
+            dcWriteReqReg <= '0;
+        end
+        else begin
+            lsuCacheGrtReg <= hybPort.lsuCacheGrt;
+
+            for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+                dcReadReqReg[i] <= lsu.dcReadReq[i];
+                dcReadAddrRegTagStg[i] <= lsu.dcReadAddr[i];
+                dcReadUncachableReg[i] <= lsu.dcReadUncachable[i];
+                dcReadActiveListPtrReg[i] <= lsu.dcReadActiveListPtr[i];
+            end
+
+            dcReadAddrRegDataStg <= dcReadAddrRegTagStg;
+
+            dcWriteReqReg <= lsu.dcWriteReq;
+            dcWriteAddrReg <= lsu.dcWriteAddr;
+            dcWriteUncachableReg <= lsu.dcWriteUncachable;
+        end
+    end
+
+    `RSD_STATIC_ASSERT(
+        $bits(LSQ_BlockDataPath) <= $bits(DCacheLinePath),
+        "The width of a DCache line must be same or greater than that of an LSQ block."
+    );
+
+    // Load/Store request wiring and hit detection
+    always_comb begin
+
+        // --- Load request (MemoryExecutionStage) ---
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            hybPort.lsuCacheReq[(i+DCACHE_LSU_READ_PORT_BEGIN)] = lsu.dcReadReq[i];
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagWE = FALSE;
+            if (activeFA) begin
+                hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].indexIn = HybFA_ToIndexPartFromFullAddr(lsu.dcReadAddr[i]);
+                hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagDataIn = HybFA_ToTagPartFromFullAddr(lsu.dcReadAddr[i]);
+            end
+            else begin
+                hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].indexIn = HybSA_ToIndexPartFromFullAddr(lsu.dcReadAddr[i]);
+                hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagDataIn = HybSA_ToTagPartFromFullAddr(lsu.dcReadAddr[i]);
+            end
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagValidIn = TRUE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataDataIn = '0;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataByteWE = '0;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataWE = FALSE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataWE_OnTagHit = FALSE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].dataDirtyIn = FALSE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].evictWay = '0;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isVictimEviction = FALSE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isFlushReq = FALSE;
+        end
+
+        // --- Load hit detection (MemoryTagAccessStage) ---
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            hit[i] = FALSE;
+            if (hybPort.lsuMuxTagOut[(i+DCACHE_LSU_READ_PORT_BEGIN)].tagHit &&
+                lsuCacheGrtReg[(i+DCACHE_LSU_READ_PORT_BEGIN)])
+                hit[i] = TRUE;
+        end
+
+        // --- Load data output (MemoryAccessStage) ---
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            lsu.dcReadData[i] = hybPort.lsuMuxDataOut[i].dataDataOut;
+            lsu.dcReadHit[i] = hit[i];
+        end
+
+        // --- Store request (commit stage) ---
+        for (int i = 0; i < DCACHE_LSU_WRITE_PORT_NUM; i++) begin
+            assert(DCACHE_LSU_WRITE_PORT_NUM == 1);
+            storedLineData = lsu.dcWriteData;
+            storedLineByteWE = lsu.dcWriteByteWE;
+
+            hybPort.lsuCacheReq[(i+DCACHE_LSU_WRITE_PORT_BEGIN)] = lsu.dcWriteReq;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagWE = FALSE;
+            if (activeFA) begin
+                hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].indexIn = HybFA_ToIndexPartFromFullAddr(lsu.dcWriteAddr);
+                hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagDataIn = HybFA_ToTagPartFromFullAddr(lsu.dcWriteAddr);
+            end
+            else begin
+                hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].indexIn = HybSA_ToIndexPartFromFullAddr(lsu.dcWriteAddr);
+                hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagDataIn = HybSA_ToTagPartFromFullAddr(lsu.dcWriteAddr);
+            end
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagValidIn = TRUE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataDataIn = storedLineData;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataByteWE = storedLineByteWE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataWE = FALSE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataWE_OnTagHit = TRUE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].dataDirtyIn = TRUE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].evictWay = '0;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isVictimEviction = FALSE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isFlushReq = FALSE;
+
+            lsu.dcWriteReqAck = hybPort.lsuCacheGrt[(i+DCACHE_LSU_WRITE_PORT_BEGIN)];
+        end
+
+        // --- Store hit detection ---
+        for (int i = 0; i < DCACHE_LSU_WRITE_PORT_NUM; i++) begin
+            assert(DCACHE_LSU_WRITE_PORT_NUM == 1);
+            hit[(i+DCACHE_LSU_WRITE_PORT_BEGIN)] = FALSE;
+            if (hybPort.lsuMuxTagOut[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].tagHit &&
+                lsuCacheGrtReg[(i+DCACHE_LSU_WRITE_PORT_BEGIN)])
+                hit[(i+DCACHE_LSU_WRITE_PORT_BEGIN)] = TRUE;
+            lsu.dcWriteHit = hit[(i+DCACHE_LSU_WRITE_PORT_BEGIN)];
+        end
+
+    end
+
+    always_comb begin
+        hybPort.storedLineData = storedLineData;
+        hybPort.storedLineByteWE = storedLineByteWE;
+    end
+
+    // Miss request generation
+    always_comb begin
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            missReq[i] =
+                !hit[i] &&
+                !hybPort.lsuMuxTagOut[i].mshrConflict &&
+                dcReadReqReg[i] &&
+                lsuCacheGrtReg[i];
+            missAddr[i] = dcReadAddrRegTagStg[i];
+            missIsUncachable[i] = dcReadUncachableReg[i];
+            missActiveListPtr[i] = dcReadActiveListPtrReg[i];
+        end
+
+        for (int i = DCACHE_LSU_WRITE_PORT_BEGIN; i < DCACHE_LSU_WRITE_PORT_NUM + DCACHE_LSU_READ_PORT_NUM; i++) begin
+            assert(DCACHE_LSU_WRITE_PORT_NUM == 1);
+            missReq[i] = !hit[i] && !hybPort.lsuMuxTagOut[i].mshrConflict &&
+                         dcWriteReqReg && lsuCacheGrtReg[i];
+            missAddr[i] = dcWriteAddrReg;
+            missIsUncachable[i] = dcWriteUncachableReg;
+            missActiveListPtr[i] = '0;
+        end
+    end
+
+    // MSHR allocation
+    always_comb begin
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            lsuLoadHasAllocatedMSHR[i] = FALSE;
+            lsuLoadMSHRID[i] = '0;
+        end
+        for (int i = 0; i < DCACHE_LSU_WRITE_PORT_NUM; i++) begin
+            lsuStoreHasAllocatedMSHR[i] = FALSE;
+            lsuStoreMSHRID[i] = '0;
+        end
+
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            lsuMSHRAddrHit[i] = hybPort.lsuMuxTagOut[i].mshrAddrHit;
+            lsuMSHRAddrHitMSHRID[i] = hybPort.lsuMuxTagOut[i].mshrAddrHitMSHRID;
+            lsuMSHRReadHit[i] = hybPort.lsuMuxTagOut[i].mshrReadHit;
+            lsuMSHRReadData[i] = hybPort.lsuMuxTagOut[i].mshrReadData;
+        end
+
+        for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++)
+            mshrConflict[i] = hybPort.lsuMuxTagOut[i].mshrConflict;
+
+        // Check address conflict in missed accesses this cycle
+        for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+            for (int m = 0; m < i; m++) begin
+                if (missReq[m]) begin
+                    if (activeFA ?
+                        (HybFA_ToIndexPartFromFullAddr(missAddr[i]) == HybFA_ToIndexPartFromFullAddr(missAddr[m])) :
+                        (HybSA_ToIndexPartFromFullAddr(missAddr[i]) == HybSA_ToIndexPartFromFullAddr(missAddr[m])))
+                        mshrConflict[i] = TRUE;
+                end
+            end
+        end
+
+        for (int i = 0; i < MSHR_NUM; i++) begin
+            portInitMSHR[i] = FALSE;
+            portInitMSHR_Addr[i] = '0;
+            portInitMSHR_ActiveListPtr[i] = '0;
+            portIsAllocatedByStore[i] = FALSE;
+            portIsUncachable[i] = FALSE;
+        end
+
+        for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+            if (!missReq[i] || mshrConflict[i])
+                continue;
+
+            for (int m = 0; m < MSHR_NUM; m++) begin
+                if (!hybPort.mshrValid[m] && !portInitMSHR[m]) begin
+                    portInitMSHR[m] = TRUE;
+                    portInitMSHR_Addr[m] = missAddr[i];
+                    portInitMSHR_ActiveListPtr[m] = missActiveListPtr[i];
+                    portIsUncachable[m] = missIsUncachable[i];
+                    if (i < DCACHE_LSU_READ_PORT_NUM) begin
+                        lsuLoadHasAllocatedMSHR[i] = TRUE;
+                        lsuLoadMSHRID[i] = m;
+                    end
+                    else begin
+                        lsuStoreHasAllocatedMSHR[i-DCACHE_LSU_READ_PORT_NUM] = TRUE;
+                        lsuStoreMSHRID[i-DCACHE_LSU_READ_PORT_NUM] = m;
+                        portIsAllocatedByStore[m] = TRUE;
+                    end
+                    break;
+                end
+            end
+        end
+
+        for (int i = 0; i < MSHR_NUM; i++) begin
+            hybPort.initMSHR[i] = portInitMSHR[i];
+            hybPort.initMSHR_Addr[i] = portInitMSHR_Addr[i];
+            hybPort.initMSHR_ActiveListPtr[i] = portInitMSHR_ActiveListPtr[i];
+            hybPort.isAllocatedByStore[i] = portIsAllocatedByStore[i];
+            hybPort.isUncachable[i] = portIsUncachable[i];
+        end
+
+        hybPort.lsuCacheGrtReg = lsuCacheGrtReg;
+
+        // Output control signals to LSU
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++)
+            lsu.dcReadBusy[i] = mshrConflict[i];
+        lsu.dcWriteBusy = mshrConflict[DCACHE_LSU_WRITE_PORT_BEGIN];
+
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            lsu.mshrAddrHit[i] = lsuMSHRAddrHit[i];
+            lsu.mshrAddrHitMSHRID[i] = lsuMSHRAddrHitMSHRID[i];
+            lsu.mshrReadHit[i] = lsuMSHRReadHit[i];
+            lsu.mshrReadData[i] = lsuMSHRReadData[i];
+        end
+
+        for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+            lsu.loadHasAllocatedMSHR[i] = lsuLoadHasAllocatedMSHR[i];
+            lsu.loadMSHRID[i] = lsuLoadMSHRID[i];
+        end
+
+        for (int i = 0; i < DCACHE_LSU_WRITE_PORT_NUM; i++) begin
+            lsu.storeHasAllocatedMSHR[i] = lsuStoreHasAllocatedMSHR[i];
+            lsu.storeMSHRID[i] = lsuStoreMSHRID[i];
+        end
+    end
+
+    always_comb begin
+        for (int i = 0; i < MSHR_NUM; i++)
+            lsuMakeMSHRCanBeInvalidDirect[i] = lsu.makeMSHRCanBeInvalidDirect[i];
+        for (int i = 0; i < MSHR_NUM; i++)
+            hybPort.mshrCanBeInvalidDirect[i] = lsuMakeMSHRCanBeInvalidDirect[i];
+    end
 
     // =========================================================================
     // Switch FSM
     // =========================================================================
+    // Detect mode change from CSR
+
+
     always_ff @(posedge lsu.clk) begin
         if (lsu.rst) begin
             activeFA <= FALSE;
             pendingFA <= FALSE;
             switchPhase <= HYB_NORMAL;
+            prevFA_Mode <= FALSE;
         end
         else begin
+            prevFA_Mode <= cacheSystem.dcacheFA_Mode;
             case (switchPhase)
                 HYB_NORMAL: begin
-                    if (cacheSystem.dcacheFA_ModeChanged) begin
+                    if (cacheSystem.dcacheFA_Mode != prevFA_Mode) begin
                         pendingFA <= cacheSystem.dcacheFA_Mode;
                         switchPhase <= HYB_FLUSH_WAIT;
                     end
@@ -550,11 +2115,6 @@ module HybDCache(
         hybPort.memAccessResponse = cacheSystem.dcMemAccessResponse;
     end
 
-    // fadcacheSearchDone — not applicable to HybDCache (managed internally)
-    always_comb begin
-        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++)
-            lsu.fadcacheSearchDone[r] = TRUE;
-    end
 
     // MSHR phase/valid to LSU (for ReplayQueue gating)
     always_comb begin

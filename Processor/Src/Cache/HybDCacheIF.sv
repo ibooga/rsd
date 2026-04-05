@@ -167,18 +167,10 @@ input
 `endif
     );
 
-    // SA arbiter (from DCacheArrayPortArbiter)
-    modport HybDCacheSAArbiter(
+    // Combined arbiter (SA + FA logic, selects on activeFA)
+    modport HybDCacheArbiter(
     input
-        lsuCacheReq, mshrCacheReq, dcFlushing,
-    output
-        lsuCacheGrt, mshrCacheGrt,
-        cacheArrayInSel, cacheArrayOutSel, cacheArrayInGrant
-    );
-
-    // FA arbiter (from FaDCacheArrayPortArbiter — adds search signals)
-    modport HybDCacheFAArbiter(
-    input
+        activeFA,
         lsuCacheReq, mshrCacheReq, dcFlushing,
         pendingSearchActive, searchPortBusy,
     output
@@ -186,29 +178,10 @@ input
         cacheArrayInSel, cacheArrayOutSel, cacheArrayInGrant
     );
 
-    // SA multiplexer (from DCacheArrayPortMultiplexer)
-    modport HybDCacheSAMux(
+    // Combined multiplexer (SA + FA logic with search FSM, selects on activeFA)
+    modport HybDCacheMux(
     input
-        clk, rst, rstStart,
-        mshrCacheMuxIn, lsuMuxIn,
-        tagArrayDataOut, tagArrayValidOut,
-        dataArrayDataOut, replArrayDataOut,
-        cacheArrayInSel, cacheArrayOutSel, cacheArrayInGrant,
-        dataArrayDirtyOut,
-        mshrAddr, mshrValid, mshrPhase, mshrData,
-    output
-        mshrCacheMuxTagOut, mshrCacheMuxDataOut,
-        lsuMuxTagOut, lsuMuxDataOut,
-        tagArrayWE, tagArrayWriteWay, tagArrayIndexIn, tagArrayDataIn, tagArrayValidIn,
-        dataArrayWE, dataArrayIndexIn, dataArrayDataIn, dataArrayDirtyIn,
-        dataArrayByteWE_In, dataArrayWriteWay, dataArrayReadWay, dataArrayDoesReadEvictedWay,
-        replArrayWE, replArrayIndexIn, replArrayDataIn
-    );
-
-    // FA multiplexer (from FaDCacheArrayPortMultiplexer — adds search + perf counters)
-    modport HybDCacheFAMux(
-    input
-        clk, rst, rstStart,
+        clk, rst, rstStart, activeFA,
         mshrCacheMuxIn, lsuMuxIn, lsuCacheReq,
         tagArrayDataOut, tagArrayValidOut,
         dataArrayDataOut, replArrayDataOut,
@@ -243,28 +216,10 @@ input
         memAddr, memData, memWE, mshrMemMuxOut
     );
 
-    // SA miss handler
-    modport HybDCacheSAMissHandler(
+    // Combined miss handler (SA + FA logic, selects on activeFA)
+    modport HybDCacheMissHandler(
     input
-        clk, rst,
-        initMSHR, initMSHR_Addr, initMSHR_ActiveListPtr,
-        mshrCacheGrt, mshrCacheMuxTagOut, mshrCacheMuxDataOut,
-        mshrMemGrt, mshrMemMuxOut,
-        memAccessResult, memAccessResponse,
-        mshrCanBeInvalidDirect, isAllocatedByStore, isUncachable,
-        storedLineData, storedLineByteWE,
-        dcFlushing,
-    output
-        mshrCacheReq, mshrCacheMuxIn,
-        mshrMemReq, mshrMemMuxIn,
-        mshrValid, mshrAddr, mshrPhase, mshrData,
-        mshrFlushComplete
-    );
-
-    // FA miss handler (adds globalLRU_EvictEntry input)
-    modport HybDCacheFAMissHandler(
-    input
-        clk, rst,
+        clk, rst, activeFA,
         initMSHR, initMSHR_Addr, initMSHR_ActiveListPtr,
         mshrCacheGrt, mshrCacheMuxTagOut, mshrCacheMuxDataOut,
         mshrMemGrt, mshrMemMuxOut,

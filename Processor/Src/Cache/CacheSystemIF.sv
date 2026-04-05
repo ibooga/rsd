@@ -60,6 +60,7 @@ interface CacheSystemIF( input logic clk, rst );
         dcFlushReq,
         flushComplete,
         dcacheFA_Mode,
+        dcacheFA_ModeChanged,
     output
         dcMemAccessReq,
         dcFlushReqAck,

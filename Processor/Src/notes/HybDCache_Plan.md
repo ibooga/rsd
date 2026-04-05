@@ -217,23 +217,27 @@ The SA controller compares only the lower `SA_TAG_BIT_WIDTH` bits of the stored 
 
 ### Phase 3: Integrate SA and FA controller logic
 
-**Status**: REVERTED — initial approach of instantiating standalone DCache/FaDCache sub-modules failed because their internal assumptions (e.g., FaDCache uses `DCACHE_INDEX_NUM` as FA row count) conflict with HYB geometry where `DCACHE_INDEX_NUM = SA depth ≠ FA row count`.
+**Status**: COMPLETE — combined SA/FA controller modules implemented.
 
-**Revised approach**: HybDCache contains its own isolated copies of the controller logic, derived from DCache/FaDCache but parameterized for the hybrid geometry. The FA controller uses `DCACHE_FA_ROW_NUM` instead of `DCACHE_INDEX_NUM` for search and addressing.
+**Implemented approach**: Combined SA/FA modules that branch on `activeFA` at runtime. This avoids multi-driver conflicts (both SA and FA output the same interface signals) and reduces code duplication. Each module contains both SA and FA logic paths, selected by the `activeFA` signal from the switch FSM.
 
 **Goal**: Create self-contained SA and FA controller logic within HybDCache.sv, sharing the HybDCacheArray.
 
-**Files**: `Cache/HybDCache.sv`
+**Files**: `Cache/HybDCache.sv`, `Cache/HybDCacheIF.sv`
 
-**Isolated controller modules** (new, defined within `HybDCache.sv`):
+**Combined controller modules** (defined within `HybDCache.sv`):
 
-Each controller is a self-contained module with its own arbiter, multiplexer, miss handler, and top-level LSU wiring logic. They are derived from DCache.sv and FaDCache.sv but parameterized for the hybrid geometry:
+Three combined modules replace the originally planned separate SA/FA controllers:
 
-- `HybDCacheSAController` — contains SA arbiter, SA multiplexer, SA miss handler, SA top-level wiring. Uses `DCACHE_INDEX_NUM` for SA addressing (full array depth). Uses `DCACHE_SA_TAG_BIT_WIDTH` for tag comparison. Connected to `HybDCacheIF`.
+- `HybDCacheArbiter` — Combined SA+FA arbiter. FA-specific: blocks store port during `pendingSearchActive` or when MSHR needs a port; skips ports locked by `searchPortBusy`. Connected via `HybDCacheIF.HybDCacheArbiter` modport.
 
-- `HybDCacheFAController` — contains FA arbiter, FA multiplexer, FA search FSM, FA miss handler, FA top-level wiring. Uses `DCACHE_FA_ROW_NUM` for search row count and FA addressing (NOT `DCACHE_INDEX_NUM`). Uses `DCACHE_TAG_BIT_WIDTH` (full FA width) for tag comparison. Connected to `HybDCacheIF`.
+- `HybDCacheMux` — Combined SA+FA multiplexer with FA search FSM. FA-specific: sequential search controller iterating `DCACHE_FA_ROW_NUM` rows, multi-row data/LRU/WE overrides, perf counters. MSHR conflict/tag comparison uses `HybSA_*` or `HybFA_*` address functions based on `activeFA`. Connected via `HybDCacheIF.HybDCacheMux` modport.
 
-Both controllers present the same output signal set to the HybDCache top module (hit, missReq, dcReadData, etc.). The top module muxes between them based on `activeFA`.
+- `HybDCacheMissHandler` — Combined SA+FA miss handler. FA-specific: pre-computes evictWay/evictRow from `globalLRU_EvictEntry` at MSHR allocation, iterates all ways×rows during flush, uses `HybFA_BuildFullAddr` for victim addresses. Connected via `HybDCacheIF.HybDCacheMissHandler` modport.
+
+Top-level LSU wiring in HybDCache uses `activeFA` branches for address functions (`HybSA_*` vs `HybFA_*`).
+
+**Why combined modules**: Both SA and FA controllers output the same signal set (lsuCacheGrt, tagArrayWE, mshrCacheReq, etc.) through the shared HybDCacheIF. Separate modules would create multi-driver conflicts. Combined modules avoid this by having only one driver per signal, with internal branching on `activeFA`. Since `activeFA` only changes during the SWAP phase (after full cache flush with no active operations), the runtime branch has no metastability or mid-transaction concerns.
 
 **Why not reuse standalone modules**: The standalone DCache and FaDCache have `DCACHE_INDEX_NUM` hardcoded throughout as "my row count". In HYB mode, `DCACHE_INDEX_NUM = SA depth = 64`, which is correct for SA but wrong for FA (which needs `DCACHE_FA_ROW_NUM = 8`). Modifying the standalone modules to accept a parameterized row count would pollute their code with HYB-specific ifdefs. Isolated copies avoid this.
 
@@ -346,11 +350,20 @@ Actually, the flush DOES need dirty writeback — we can't just clear valid bits
 **Goal**: Verify correctness in both modes and during switching.
 
 **Tests**:
-1. **SA mode only**: PASS — all test-1 tests match DCache baseline (only CacheFlush fails, pre-existing). IPC identical.
-2. **FA mode only**: NOT YET TESTED — need to verify FA controller works through HybDCache.
-3. **Mode switch during test**: PASS — CacheModeToggle test switches SA→FA→SA with correct serial output and continues executing.
-4. **Flush correctness**: NOT YET VERIFIED — need VCD inspection.
-5. **Back-to-back switches**: NOT YET TESTED.
+1. **SA mode only**: PASS — all 51 test-1 tests pass, including CacheFlush (which the all-ways flush iteration fixes vs baseline DCache).
+2. **FA mode within-mode**: PASS — FA mode writes and reads work correctly within FA mode. Verified via HybDCacheTest P4/P5 and HybFAStressTest P2-P5, P7.
+3. **Mode switch + cross-mode data persistence**: PASS — HybDCacheTest P1-P8 all pass. Dirty data correctly written back to memory during flush, re-fetched by incoming controller. Both SA→FA and FA→SA directions verified.
+4. **FA capacity overflow + LRU eviction**: PASS — HybFAStressTest P2-P5, P7 pass. 192-line sequential scan (3× capacity) with correct eviction and dirty writeback.
+5. **FA store-after-eviction**: 1 ERROR — HybFAStressTest P6 has 1 eviction target collision (line 118 gets line 22's data). This is a pre-existing FA-mode bug confirmed in standalone FaDCache (same test pattern produces similar collision). Caused by `globalLRU_EvictEntry` not updating fast enough between consecutive MSHR allocations.
+6. **FA→SA mode switch**: PASS — HybFAStressTest P8 correctly flushes FA dirty data and SA mode reads it back.
+
+**Known Issues (resolved)**:
+- Makefile `#` comment with `\` continuation swallowed `+define+RSD_USE_HYB_DCACHE` — fixed by restructuring define lines.
+- `initial assert` not supported by Verilator — removed from CacheSystemTypes.sv.
+- Inline `logic` declarations in `always_comb` not supported by Verilator — moved to module scope.
+
+**Known Issues (remaining)**:
+- FA eviction target collision: pre-existing bug in FA mode where `globalLRU_EvictEntry` + `tagValidBitmap` NBA timing allows consecutive MSHR allocations to target the same cache entry. Affects both standalone FaDCache and HybDCache FA path. Rare (1 collision per 128+ evictions in stress test).
 
 ## Remaining Open Questions
 
