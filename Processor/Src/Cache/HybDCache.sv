@@ -1103,14 +1103,23 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             port.dataArrayDataIn[p]    = muxInReg[p].dataDataIn;
             port.dataArrayDirtyIn[p]   = muxInReg[p].dataDirtyIn;
             port.dataArrayWriteWay[p]  = muxInReg[p].tagWE ? muxInReg[p].evictWay : repHitWay[p];
-            port.dataArrayDoesReadEvictedWay[p] = muxInReg[p].isVictimEviction;
-            // During flush, read from evictWay (=flushWay) instead of repHitWay.
-            // Without this, all-ways flush reads way 0 data for every way,
-            // causing wrong dirty data to be written back for ways 1-7.
-            if (muxInReg[p].isFlushReq)
+            // Flush: always read from evictWay (=flushWay) since the
+            // all-ways flush iterates flushWay in both SA and FA modes.
+            // FA victim eviction: use MSHR's saved evictWay directly
+            // (the live globalEvictEntry may have changed since allocation).
+            // SA victim eviction: use replArrayResult (per-set LRU, stable).
+            if (muxInReg[p].isFlushReq) begin
+                port.dataArrayDoesReadEvictedWay[p] = FALSE;
                 port.dataArrayReadWay[p] = muxInReg[p].evictWay;
-            else
+            end
+            else if (port.activeFA && muxInReg[p].isVictimEviction) begin
+                port.dataArrayDoesReadEvictedWay[p] = FALSE;
+                port.dataArrayReadWay[p] = muxInReg[p].evictWay;
+            end
+            else begin
+                port.dataArrayDoesReadEvictedWay[p] = muxInReg[p].isVictimEviction;
                 port.dataArrayReadWay[p] = repHitWay[p];
+            end
             port.dataArrayByteWE_In[p] = muxInReg[p].dataByteWE;
             port.dataArrayWE[p] =
                 muxInReg[p].dataWE || (muxInReg[p].dataWE_OnTagHit && repIsHit[p]);

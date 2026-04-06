@@ -1395,8 +1395,23 @@ module FaDCacheArrayPortMultiplexer(FaDCacheIF.FaDCacheArrayPortMultiplexer port
 
             // If dataArrayDoesReadEvictedWay is valid, instead of a way of dataArrayReadWay,
             // a way specified by a replacement algorithm is read for eviction.
+`ifdef RSD_USE_FA_DCACHE
+            // FA mode: use the MSHR's saved evictWay directly, NOT the live
+            // globalEvictEntry (replArrayResult). Between MSHR allocation and
+            // VICTIM_REQUEST, globalEvictEntry may change (due to tagValidBitmap
+            // updates), causing the wrong way to be read for victim writeback.
+            if (muxInReg[p].isVictimEviction) begin
+                port.dataArrayDoesReadEvictedWay[p] = FALSE;
+                port.dataArrayReadWay[p] = muxInReg[p].evictWay;
+            end
+            else begin
+                port.dataArrayDoesReadEvictedWay[p] = FALSE;
+                port.dataArrayReadWay[p] = repHitWay[p];
+            end
+`else
             port.dataArrayDoesReadEvictedWay[p] = muxInReg[p].isVictimEviction;
             port.dataArrayReadWay[p] = repHitWay[p];
+`endif
 
             port.dataArrayByteWE_In[p] = muxInReg[p].dataByteWE;
             port.dataArrayWE[p] =
