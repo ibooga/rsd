@@ -70,6 +70,7 @@ VERILATOR_OPTION = \
 	$(RSD_VERILATOR_DEFINITION) \
 	--Mdir $(LIBRARY_WORK_RTL) \
 	+incdir+. \
+	--x-initial unique \
 	--trace \
 	-CFLAGS "-Os -include limits" \
 	-output-split 15000 \

@@ -196,6 +196,12 @@ class VerilatorSimulationDriver(object):
         self.additionalOptionList.append("ENABLE_PC_GOAL=%d" % (config.enablePC_Goal))
         if options.rsdLogFileName is not None:
             self.additionalOptionList.append("RSD_LOG_FILE=%s" % (options.rsdLogFileName))
+        # Extra simulator arguments, e.g. Verilator runtime plusargs:
+        #   RSD_SIM_EXTRA_ARGS="+verilator+rand+reset+2 +verilator+seed+7" make test-1
+        # randomizes all initial state (models SRAM power-up contents).
+        extraArgs = os.environ.get('RSD_SIM_EXTRA_ARGS', '')
+        if extraArgs:
+            self.additionalOptionList.extend(extraArgs.split())
         self.omitStdout = options.omitQuestasimMessage
         self.omitPrintCommand = options.quietMode
 

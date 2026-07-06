@@ -31,18 +31,114 @@ module BlockDualPortRAM #(
     localparam INDEX_BIT_SIZE = (ENTRY_NUM <= 1) ? 1 : $clog2(ENTRY_NUM);
     typedef logic [INDEX_BIT_SIZE-1: 0] Address;
     typedef logic [ENTRY_BIT_SIZE-1: 0] Value;
-    
+
+`ifdef RSD_SYNTHESIS_GENUS
+    // TSMC 28nm SRAM macro instantiation for matching parameters.
+    // ICache way array (tag+valid+data): 256 entries x 76 bits in the default
+    // config -> TSDN28HPCPUHDB256X80M4MWA (256x80, upper bits zero-padded).
+    // The width window (>64, <=80) tolerates tag-width changes but excludes
+    // narrow arrays (e.g. the 256x2 NRU state array), which stay behavioral.
+    generate
+        if (ENTRY_NUM == 256 && ENTRY_BIT_SIZE > 64 && ENTRY_BIT_SIZE <= 80) begin : gen_sram
+            localparam MACRO_WIDTH = 80;
+
+            // Port A: write-only, Port B: read-only.
+            // Simultaneous write+read of the same address returns X from the
+            // macro model (behavioral model returns old data); this path is
+            // only compiled for synthesis, never functional simulation.
+            logic [MACRO_WIDTH-1:0] da, qb;
+            always_comb begin
+                da = '0;
+                da[ENTRY_BIT_SIZE-1:0] = wv;
+            end
+            assign rv = qb[ENTRY_BIT_SIZE-1:0];
+
+            TSDN28HPCPUHDB256X80M4MWA sram_inst (
+                .CLK   ( clk ),
+                // Port A (write)
+                .AA    ( wa ),
+                .DA    ( da ),
+                .BWEBA ( {MACRO_WIDTH{1'b0}} ),
+                .WEBA  ( ~we ),
+                .CEBA  ( ~we ),   // Enable port A only when writing
+                .QA    (        ),
+                // Port B (read)
+                .AB    ( ra ),
+                .DB    ( {MACRO_WIDTH{1'b0}} ),
+                .BWEBB ( {MACRO_WIDTH{1'b1}} ),
+                .WEBB  ( 1'b1 ),
+                .CEBB  ( 1'b0 ),  // Read every cycle, matching behavioral rv update
+                .QB    ( qb ),
+                // Test/config pins: this macro's model requires 2'b00
+                .AWT   ( 1'b0 ),
+                .RTSEL ( 2'b00 ),
+                .WTSEL ( 2'b00 ),
+                .PTSEL ( 2'b00 )
+            );
+        end
+        else begin : gen_behavioral
+            // All other parameter combinations: use behavioral model
+            Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
+            always_ff @(posedge clk) begin
+                rv <= array[ra];
+                if(we)
+                    array[wa] <= wv;
+            end
+        end
+    endgenerate
+
+`else // !RSD_SYNTHESIS_GENUS
+
 `ifdef RSD_SYNTHESIS_OPT_MICROSEMI
     Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "lsram"
 `else
     Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
 `endif
 
+`ifdef RSD_FUNCTIONAL_SIMULATION
+    // SRAM-macro-faithful simulation for the geometry that maps to
+    // TSDN28HPCPUHDB256X80M4MWA under RSD_SYNTHESIS_GENUS (ICache way array).
+    // The macro does not guarantee read data when the other port writes a
+    // colliding row in the same cycle; the flip-flop model returns clean old
+    // data and hides any RTL reliance on that. Corrupt the read output with
+    // random data on EVERY simultaneous write+read (a superset of the macro's
+    // same-row rule, so the result is independent of the column-mux mapping).
+    // The written data itself is not corrupted, matching the macro guarantee.
+    // Define RSD_SRAM_CORRUPTION_OFF to disable the corruption (A/B control
+    // when attributing a test failure to the SRAM model vs the RTL).
+`ifdef RSD_SRAM_CORRUPTION_OFF
+    localparam SRAM_MACRO_MAPPED = 0;
+`else
+    localparam SRAM_MACRO_MAPPED =
+        (ENTRY_NUM == 256 && ENTRY_BIT_SIZE > 64 && ENTRY_BIT_SIZE <= 80);
+`endif
+
+    function automatic Value RandomCorruptValue();
+        Value v;
+        logic [31:0] r;
+        for (int b = 0; b < ENTRY_BIT_SIZE; b++) begin
+            if (b % 32 == 0)
+                r = $urandom();
+            v[b] = r[b % 32];
+        end
+        return v;
+    endfunction
+
     always_ff @(posedge clk) begin
-        rv <= array[ra];
-        if(we) 
+        if (SRAM_MACRO_MAPPED && we)
+            rv <= RandomCorruptValue();
+        else
+            rv <= array[ra];
+        if(we)
             array[wa] <= wv;
     end
+`else
+    always_ff @(posedge clk) begin
+        rv <= array[ra];
+        if(we)
+            array[wa] <= wv;
+    end
+`endif
 
 
     generate
@@ -59,14 +155,22 @@ module BlockDualPortRAM #(
         );
     endgenerate
 
+`endif // RSD_SYNTHESIS_GENUS
+
 endmodule : BlockDualPortRAM
 
 
 // True Dual Port RAM ( 2-read/write )
+// MAPS_TO_SRAM_MACRO: 1 = this instance becomes a compiled SRAM macro in the
+// ASIC flow (default; enforces macro read/write semantics in simulation and
+// requires a matching macro under RSD_SYNTHESIS_GENUS). 0 = this instance is
+// intentionally flip-flops in the ASIC (e.g. 1-bit dirty/LRU arrays, rated
+// "No" for macros in sram_ideas.md) and keeps flip-flop semantics everywhere.
 module BlockTrueDualPortRAM #(
     parameter ENTRY_NUM = 16,
     parameter ENTRY_BIT_SIZE = 1,
-    parameter PORT_NUM  = 2 // Do NOT change this parameter to synthesize True Dual Port RAM
+    parameter PORT_NUM  = 2, // Do NOT change this parameter to synthesize True Dual Port RAM
+    parameter MAPS_TO_SRAM_MACRO = 1
 )(
     input logic clk,
     input logic we[PORT_NUM],
@@ -82,7 +186,18 @@ module BlockTrueDualPortRAM #(
     // TSMC 28nm SRAM macro instantiation for matching parameters.
     // DCache tag array: 64 entries x 14 bits -> TSDN28HPCPUHDB64X14M4MWA
     generate
-        if (ENTRY_NUM == 64 && ENTRY_BIT_SIZE == 14) begin : gen_sram
+        if (MAPS_TO_SRAM_MACRO == 0) begin : gen_ff_intended
+            // Intentionally flip-flops in the ASIC — no macro, no error.
+            Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
+            for (genvar i = 0; i < PORT_NUM; i++) begin
+                always_ff @(posedge clk) begin
+                    rv[i] <= array[ rwa[i] ];
+                    if(we[i])
+                        array[ rwa[i] ] <= wv[i];
+                end
+            end
+        end
+        else if (ENTRY_NUM == 64 && ENTRY_BIT_SIZE == 14) begin : gen_sram
             // Active-low write enable
             wire web_a = ~we[0];
             wire web_b = ~we[1];
@@ -106,15 +221,22 @@ module BlockTrueDualPortRAM #(
                 .WEBB  ( web_b ),
                 .CEBB  ( 1'b0 ),
                 .QB    ( rv[1] ),
-                // Tie test/config pins to recommended defaults
+                // Test/config pins: the macro models require 2'b00
                 .AWT   ( 1'b0 ),
-                .RTSEL ( 2'b01 ),
-                .WTSEL ( 2'b01 ),
-                .PTSEL ( 2'b01 )
+                .RTSEL ( 2'b00 ),
+                .WTSEL ( 2'b00 ),
+                .PTSEL ( 2'b00 )
             );
         end
         else begin : gen_behavioral
-            // All other parameter combinations: use behavioral model
+            // No SRAM macro matches this geometry. Every instance of this
+            // module (DCache tag arrays) must map to a macro in the ASIC
+            // flow — a silent flip-flop fallback here previously invalidated
+            // synthesis results. Compile a macro for this shape (see
+            // SRAM_COMPILER_GUIDE.md), add its .lib/.lef to
+            // synthesize_tsmc28_sram.tcl, and add a branch above.
+            $error("BlockTrueDualPortRAM: no SRAM macro for ENTRY_NUM=%0d ENTRY_BIT_SIZE=%0d",
+                   ENTRY_NUM, ENTRY_BIT_SIZE);
             Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
             for (genvar i = 0; i < PORT_NUM; i++) begin
                 always_ff @(posedge clk) begin
@@ -134,7 +256,56 @@ module BlockTrueDualPortRAM #(
     Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
 `endif
 
-`ifdef RSD_SYNTHESIS_DESIGN_COMPILER
+`ifdef RSD_FUNCTIONAL_SIMULATION
+    // SRAM-macro-faithful simulation. This module's only use is the DCache
+    // tag array, which maps to a TSMC dual-port SRAM macro in the ASIC flow
+    // for ANY configured geometry, so the macro's semantics are modeled for
+    // every parameterization (cache resizing stays covered without touching
+    // this code):
+    //  - A writing port's read output is garbage: the macro holds the
+    //    previous Q value on a write cycle, while a flip-flop array would
+    //    return the old data at the written address. RTL must consume
+    //    neither.
+    //  - A read colliding with the OTHER port's write to the same address
+    //    is garbage (TSMC same-address contention rule; the write itself
+    //    completes correctly). Reads of other addresses are unaffected.
+    function automatic Value RandomCorruptValue();
+        Value v;
+        logic [31:0] r;
+        for (int b = 0; b < ENTRY_BIT_SIZE; b++) begin
+            if (b % 32 == 0)
+                r = $urandom();
+            v[b] = r[b % 32];
+        end
+        return v;
+    endfunction
+
+    generate
+        for (genvar i = 0; i < PORT_NUM; i++) begin
+            always_ff @(posedge clk) begin
+                logic corrupt;
+                corrupt = 1'b0;
+`ifndef RSD_SRAM_CORRUPTION_OFF
+                if (MAPS_TO_SRAM_MACRO != 0) begin
+                    corrupt = we[i];
+                    for (int j = 0; j < PORT_NUM; j++) begin
+                        if (j != i && we[j] && rwa[j] == rwa[i])
+                            corrupt = 1'b1;
+                    end
+                end
+`endif
+`ifdef RSD_SRAM_CONTENTION_DEBUG
+                if (corrupt)
+                    $display("[SRAM-contention @%0t] %m port%0d addr=%0h weSelf=%b weOther=%b",
+                        $time, i, rwa[i], we[i], we[1-i]);
+`endif
+                rv[i] <= corrupt ? RandomCorruptValue() : array[ rwa[i] ];
+                if(we[i])
+                    array[ rwa[i] ] <= wv[i];
+            end
+        end
+    endgenerate
+`elsif RSD_SYNTHESIS_DESIGN_COMPILER
     // Design Compiler does not accept the statements for Synplify
     always_ff @(posedge clk) begin
         for (int i = 0; i < PORT_NUM; i++) begin
@@ -191,7 +362,8 @@ module BlockTrueDualPortRAM_ByteWE #(
     parameter ENTRY_NUM = 64,
     parameter ENTRY_BIT_SIZE = 64,
     parameter BYTE_NUM = 8,
-    parameter PORT_NUM = 2  // Do NOT change this parameter to synthesize True Dual Port RAM
+    parameter PORT_NUM = 2,  // Do NOT change this parameter to synthesize True Dual Port RAM
+    parameter MAPS_TO_SRAM_MACRO = 1  // See BlockTrueDualPortRAM
 )(
     input  logic clk,
     input  logic we[PORT_NUM],
@@ -211,7 +383,24 @@ module BlockTrueDualPortRAM_ByteWE #(
     // TSMC 28nm SRAM macro instantiation for matching parameters.
     // DCache data array: 64 entries x 64 bits x 8-byte WE -> TSDN28HPCPUHDB64X64M4MWA
     generate
-        if (ENTRY_NUM == 64 && ENTRY_BIT_SIZE == 64 && BYTE_NUM == 8) begin : gen_sram
+        if (MAPS_TO_SRAM_MACRO == 0) begin : gen_ff_intended
+            // Intentionally flip-flops in the ASIC — no macro, no error.
+            Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
+            for (genvar p = 0; p < PORT_NUM; p++) begin
+                always_ff @(posedge clk) begin
+                    rv[p] <= array[rwa[p]];
+                    if (we[p]) begin
+                        for (int b = 0; b < BYTE_NUM; b++) begin
+                            if (byteWE[p][b])
+                                array[rwa[p]][b*BYTE_SIZE +: BYTE_SIZE] <= wv[p][b*BYTE_SIZE +: BYTE_SIZE];
+                        end
+                        for (int e = DATA_BITS; e < ENTRY_BIT_SIZE; e++)
+                            array[rwa[p]][e] <= wv[p][e];
+                    end
+                end
+            end
+        end
+        else if (ENTRY_NUM == 64 && ENTRY_BIT_SIZE == 64 && BYTE_NUM == 8) begin : gen_sram
             // Active-low write enable
             wire web_a = ~we[0];
             wire web_b = ~we[1];
@@ -244,15 +433,22 @@ module BlockTrueDualPortRAM_ByteWE #(
                 .WEBB  ( web_b ),
                 .CEBB  ( 1'b0 ),
                 .QB    ( rv[1] ),
-                // Tie test/config pins to recommended defaults
+                // Test/config pins: the macro models require 2'b00
                 .AWT   ( 1'b0 ),
-                .RTSEL ( 2'b01 ),
-                .WTSEL ( 2'b01 ),
-                .PTSEL ( 2'b01 )
+                .RTSEL ( 2'b00 ),
+                .WTSEL ( 2'b00 ),
+                .PTSEL ( 2'b00 )
             );
         end
         else begin : gen_behavioral
-            // All other parameter combinations: use behavioral model
+            // No SRAM macro matches this geometry. Every instance of this
+            // module (DCache data arrays) must map to a macro in the ASIC
+            // flow — a silent flip-flop fallback here previously invalidated
+            // synthesis results. Compile a macro for this shape (see
+            // SRAM_COMPILER_GUIDE.md), add its .lib/.lef to
+            // synthesize_tsmc28_sram.tcl, and add a branch above.
+            $error("BlockTrueDualPortRAM_ByteWE: no SRAM macro for ENTRY_NUM=%0d ENTRY_BIT_SIZE=%0d BYTE_NUM=%0d",
+                   ENTRY_NUM, ENTRY_BIT_SIZE, BYTE_NUM);
             Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
             for (genvar p = 0; p < PORT_NUM; p++) begin
                 always_ff @(posedge clk) begin
@@ -278,7 +474,55 @@ module BlockTrueDualPortRAM_ByteWE #(
     Value array[ENTRY_NUM];   // synthesis syn_ramstyle = "block_ram"
 `endif
 
-`ifdef RSD_SYNTHESIS_DESIGN_COMPILER
+`ifdef RSD_FUNCTIONAL_SIMULATION
+    // SRAM-macro-faithful simulation for ANY configured geometry — see the
+    // comment in BlockTrueDualPortRAM. Same rules: a writing port's own read
+    // output is garbage, and a read colliding with the other port's write to
+    // the same address is garbage. The write itself (including byte-lane
+    // masking) completes correctly.
+    function automatic Value RandomCorruptValue();
+        Value v;
+        logic [31:0] r;
+        for (int b = 0; b < ENTRY_BIT_SIZE; b++) begin
+            if (b % 32 == 0)
+                r = $urandom();
+            v[b] = r[b % 32];
+        end
+        return v;
+    endfunction
+
+    generate
+        for (genvar p = 0; p < PORT_NUM; p++) begin
+            always_ff @(posedge clk) begin
+                logic corrupt;
+                corrupt = 1'b0;
+`ifndef RSD_SRAM_CORRUPTION_OFF
+                if (MAPS_TO_SRAM_MACRO != 0) begin
+                    corrupt = we[p];
+                    for (int j = 0; j < PORT_NUM; j++) begin
+                        if (j != p && we[j] && rwa[j] == rwa[p])
+                            corrupt = 1'b1;
+                    end
+                end
+`endif
+`ifdef RSD_SRAM_CONTENTION_DEBUG
+                if (corrupt)
+                    $display("[SRAM-contention @%0t] %m port%0d addr=%0h weSelf=%b weOther=%b",
+                        $time, p, rwa[p], we[p], we[1-p]);
+`endif
+                rv[p] <= corrupt ? RandomCorruptValue() : array[rwa[p]];
+                if (we[p]) begin
+                    for (int b = 0; b < BYTE_NUM; b++) begin
+                        if (byteWE[p][b])
+                            array[rwa[p]][b*BYTE_SIZE +: BYTE_SIZE] <= wv[p][b*BYTE_SIZE +: BYTE_SIZE];
+                    end
+                    for (int e = DATA_BITS; e < ENTRY_BIT_SIZE; e++)
+                        array[rwa[p]][e] <= wv[p][e];
+                end
+            end
+        end
+    endgenerate
+`elsif RSD_SYNTHESIS_DESIGN_COMPILER
     always_ff @(posedge clk) begin
         for (int p = 0; p < PORT_NUM; p++) begin
             rv[p] <= array[rwa[p]];
