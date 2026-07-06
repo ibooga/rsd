@@ -246,7 +246,8 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             // Dirty array (per-way, 1-bit — shared by both controllers)
             BlockTrueDualPortRAM #(
                 .ENTRY_NUM( DCACHE_INDEX_NUM ),
-                .ENTRY_BIT_SIZE( 1 )
+                .ENTRY_BIT_SIZE( 1 ),
+                .MAPS_TO_SRAM_MACRO( 0 )  // 1-bit array: flip-flops in ASIC
             ) dirtyArray (
                 .clk( port.clk ),
                 .we( dataArrayWE[way] ),
@@ -272,7 +273,8 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         for (genvar i = 0; i < DCACHE_TREE_LRU_STATE_BIT_NUM; i++) begin
             BlockTrueDualPortRAM #(
                 .ENTRY_NUM( DCACHE_INDEX_NUM ),
-                .ENTRY_BIT_SIZE( 1 )
+                .ENTRY_BIT_SIZE( 1 ),
+                .MAPS_TO_SRAM_MACRO( 0 )  // 1-bit array: flip-flops in ASIC
             ) saReplArray (
                 .clk( port.clk ),
                 .we( saReplArrayWE[i] ),
@@ -1411,11 +1413,15 @@ module HybDCacheMissHandler(
 
                 // --- Flush states ---
                 MSHR_PHASE_FLUSH_VICTIM_REQEUST: begin
+                    // Read-only victim read. The invalidation is a separate
+                    // access (MSHR_PHASE_FLUSH_VICTIM_INVALIDATE): an SRAM
+                    // macro returns no read data on a write cycle, so a
+                    // combined write+read would lose the victim tag/data.
                     port.mshrCacheReq[i] = TRUE;
                     port.mshrCacheMuxIn[i].indexIn = mshr[i].flushIndex;
                     port.mshrCacheMuxIn[i].tagValidIn = FALSE;
-                    port.mshrCacheMuxIn[i].tagWE = TRUE;
-                    port.mshrCacheMuxIn[i].dataWE = TRUE;
+                    port.mshrCacheMuxIn[i].tagWE = FALSE;
+                    port.mshrCacheMuxIn[i].dataWE = FALSE;
                     port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
                     port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
                     port.mshrCacheMuxIn[i].isFlushReq = TRUE;
@@ -1444,7 +1450,7 @@ module HybDCacheMissHandler(
                     end
                     else begin
                         nextMSHR[i].victimValid = FALSE;
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
                     end
                 end
 
@@ -1452,10 +1458,27 @@ module HybDCacheMissHandler(
                     nextMSHR[i].victimReceived = TRUE;
                     nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
                     nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
-                    if (nextMSHR[i].victimDirty)
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM;
+                    nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
+                end
+
+                MSHR_PHASE_FLUSH_VICTIM_INVALIDATE: begin
+                    // Clear tag valid, data, and dirty of the flushed way in a
+                    // dedicated write access, after the victim was captured.
+                    port.mshrCacheReq[i] = TRUE;
+                    port.mshrCacheMuxIn[i].indexIn = mshr[i].flushIndex;
+                    port.mshrCacheMuxIn[i].tagValidIn = FALSE;
+                    port.mshrCacheMuxIn[i].tagWE = TRUE;
+                    port.mshrCacheMuxIn[i].dataWE = TRUE;
+                    port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
+                    port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
+                    port.mshrCacheMuxIn[i].isFlushReq = TRUE;
+                    port.mshrCacheMuxIn[i].evictWay = mshr[i].flushWay;
+                    if (port.mshrCacheGrt[i])
+                        nextMSHR[i].phase = mshr[i].victimDirty ?
+                            MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM :
+                            MSHR_PHASE_FLUSH_CHECK;
                     else
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
                 end
 
                 MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM: begin

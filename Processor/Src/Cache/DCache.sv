@@ -1496,15 +1496,18 @@ module DCacheMissHandler(
             //
 
                 // FLUSH 1.
-                // Send a request to DCache to (1) get a victime line corresponding to flushIndex,
-                // and (2) subsequently reset the corresponding tag and data entry.
+                // Send a read-only request to DCache to get a victim line
+                // corresponding to flushIndex. The tag/data entry is reset in
+                // MSHR_PHASE_FLUSH_VICTIM_INVALIDATE as a separate access: an
+                // SRAM macro returns no read data on a write cycle, so a
+                // combined write+read would lose the victim tag/data.
                 MSHR_PHASE_FLUSH_VICTIM_REQEUST: begin
                     // Access the cache array.
                     port.mshrCacheReq[i] = TRUE;
                     port.mshrCacheMuxIn[i].indexIn = mshr[i].flushIndex;
                     port.mshrCacheMuxIn[i].tagValidIn = FALSE;
-                    port.mshrCacheMuxIn[i].tagWE = TRUE;
-                    port.mshrCacheMuxIn[i].dataWE = TRUE;
+                    port.mshrCacheMuxIn[i].tagWE = FALSE;
+                    port.mshrCacheMuxIn[i].dataWE = FALSE;
                     port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
                     port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
                     port.mshrCacheMuxIn[i].isFlushReq = TRUE;
@@ -1530,7 +1533,7 @@ module DCacheMissHandler(
                     else begin
                         nextMSHR[i].victimValid = FALSE;
                         // Skip receiving data and writing back.
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
                     end
                 end
 
@@ -1541,13 +1544,29 @@ module DCacheMissHandler(
                     nextMSHR[i].victimReceived = TRUE;
                     nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
                     nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
+                    nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
+                end
 
-                    if (nextMSHR[i].victimDirty) begin
-                        // Write back dirty data
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM;
+                // FLUSH 3b.
+                // Reset the tag/data entry in a dedicated write access, after
+                // the victim tag/data were captured in the MSHR.
+                MSHR_PHASE_FLUSH_VICTIM_INVALIDATE: begin
+                    port.mshrCacheReq[i] = TRUE;
+                    port.mshrCacheMuxIn[i].indexIn = mshr[i].flushIndex;
+                    port.mshrCacheMuxIn[i].tagValidIn = FALSE;
+                    port.mshrCacheMuxIn[i].tagWE = TRUE;
+                    port.mshrCacheMuxIn[i].dataWE = TRUE;
+                    port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
+                    port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
+                    port.mshrCacheMuxIn[i].isFlushReq = TRUE;
+
+                    if (port.mshrCacheGrt[i]) begin
+                        nextMSHR[i].phase = mshr[i].victimDirty ?
+                            MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM :
+                            MSHR_PHASE_FLUSH_CHECK;
                     end
                     else begin
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
                     end
                 end
 

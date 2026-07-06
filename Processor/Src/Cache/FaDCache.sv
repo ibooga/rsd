@@ -1712,8 +1712,9 @@ module FaDCacheArray(FaDCacheIF.FaDCacheArray port);
             // The dirty array is synchronized with the data array.
             BlockTrueDualPortRAM #(
                 .ENTRY_NUM( DCACHE_INDEX_NUM ),
-                .ENTRY_BIT_SIZE( 1 )
+                .ENTRY_BIT_SIZE( 1 ),
                 //.PORT_NUM( DCACHE_ARRAY_PORT_NUM )
+                .MAPS_TO_SRAM_MACRO( 0 )  // 1-bit array: flip-flops in ASIC
             ) dirtyArray (
                 .clk( port.clk ),
                 .we( dataArrayWE[way] ),
@@ -2621,12 +2622,15 @@ module FaDCacheMissHandler(
                 // Send a request to DCache to (1) get a victime line corresponding to flushIndex,
                 // and (2) subsequently reset the corresponding tag and data entry.
                 MSHR_PHASE_FLUSH_VICTIM_REQEUST: begin
-                    // Access the cache array.
+                    // Read-only victim read. The invalidation is a separate
+                    // access (MSHR_PHASE_FLUSH_VICTIM_INVALIDATE): an SRAM
+                    // macro returns no read data on a write cycle, so a
+                    // combined write+read would lose the victim tag/data.
                     port.mshrCacheReq[i] = TRUE;
                     port.mshrCacheMuxIn[i].indexIn = mshr[i].flushIndex;
                     port.mshrCacheMuxIn[i].tagValidIn = FALSE;
-                    port.mshrCacheMuxIn[i].tagWE = TRUE;
-                    port.mshrCacheMuxIn[i].dataWE = TRUE;
+                    port.mshrCacheMuxIn[i].tagWE = FALSE;
+                    port.mshrCacheMuxIn[i].dataWE = FALSE;
                     port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
                     port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
                     port.mshrCacheMuxIn[i].isFlushReq = TRUE;
@@ -2656,7 +2660,7 @@ module FaDCacheMissHandler(
                     end
                     else begin
                         nextMSHR[i].victimValid = FALSE;
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
                     end
 `else
                     // Read a victim line.
@@ -2672,7 +2676,7 @@ module FaDCacheMissHandler(
                     else begin
                         nextMSHR[i].victimValid = FALSE;
                         // Skip receiving data and writing back.
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
                     end
 `endif
                 end
@@ -2684,13 +2688,33 @@ module FaDCacheMissHandler(
                     nextMSHR[i].victimReceived = TRUE;
                     nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
                     nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
+                    nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
+                end
 
-                    if (nextMSHR[i].victimDirty) begin
-                        // Write back dirty data
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM;
+                // FLUSH 3b.
+                // Reset the tag/data entry in a dedicated write access, after
+                // the victim tag/data were captured in the MSHR.
+                MSHR_PHASE_FLUSH_VICTIM_INVALIDATE: begin
+                    port.mshrCacheReq[i] = TRUE;
+                    port.mshrCacheMuxIn[i].indexIn = mshr[i].flushIndex;
+                    port.mshrCacheMuxIn[i].tagValidIn = FALSE;
+                    port.mshrCacheMuxIn[i].tagWE = TRUE;
+                    port.mshrCacheMuxIn[i].dataWE = TRUE;
+                    port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
+                    port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
+                    port.mshrCacheMuxIn[i].isFlushReq = TRUE;
+`ifdef RSD_USE_FA_DCACHE
+                    // FA mode: evict specific way during flush
+                    port.mshrCacheMuxIn[i].evictWay = mshr[i].flushWay;
+`endif
+
+                    if (port.mshrCacheGrt[i]) begin
+                        nextMSHR[i].phase = mshr[i].victimDirty ?
+                            MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM :
+                            MSHR_PHASE_FLUSH_CHECK;
                     end
                     else begin
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
                     end
                 end
 
