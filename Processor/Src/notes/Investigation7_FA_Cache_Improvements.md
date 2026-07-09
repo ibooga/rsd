@@ -144,3 +144,19 @@ fires at this scale, then narrow it; (2) early-exit + MRU-first search
 exposure window); (3) eviction reservation; (4) search-table rework;
 (minor) FA-precise interlock, MSHR victim-read retry (correctness,
 unchanged).
+
+## Root cause named (replay-cause + per-rule counters, 2026-07-09)
+
+The invalidation rules are exonerated: R0..R6 fired 0/0/1/0/0/0/168 times.
+Store replay passes break down as 126,057 TAG MISMATCH / 12,018 blocked /
+2 invalid. The mechanism: the kernel's variables span two cache lines, so
+consecutive stores alternate tags; on DONE+mismatch the FSM camps up to
+STALE_TIMEOUT=32 cycles waiting for the original tag to return — a policy
+inherited from a load-livelock fix, but the StoreCommitter is in-order so
+for the store port the original tag CAN NEVER return. Each line
+alternation costs ~40 store-port cycles (32 camp + 8 re-search).
+
+Fix: on DONE + mismatch + granted request, the STORE port should restart
+the search immediately for the new tag (camping is pure waste there).
+Loads keep the camping policy for now (documented livelock history);
+their mismatch cost is 6,792 passes, secondary.

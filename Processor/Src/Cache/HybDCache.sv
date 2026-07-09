@@ -718,6 +718,14 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     logic searchMissWriteDetected[DCACHE_LSU_PORT_NUM];
     logic lastRowChecked[DCACHE_LSU_PORT_NUM];
     logic [6:0] staleCounter[DCACHE_LSU_PORT_NUM];
+
+    // Per-rule searchResultValid invalidation counters (simulation stats).
+    // R0 ACTIVE-end hit row+way / R1 ACTIVE-end no-hit row-only /
+    // R2 ACTIVE-end missWrite / R3 DONE-first no-hit row-only /
+    // R4 DONE-first hit row+way / R5 DONE-steady hit row+way /
+    // R6 DONE missWrite (re-asserts per cycle while condition holds)
+    DataPath statInvRule[7];
+    int dInvRule[7];
     localparam STALE_TIMEOUT = 32;
     logic searchPortBusy[DCACHE_ARRAY_PORT_NUM];
     DCacheArrayPortIndex searchArrayPort[DCACHE_LSU_PORT_NUM];
@@ -762,6 +770,11 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                 portOutRegDataStg[i] <= portOutRegTagStg[i];
             end
         end
+
+        // Per-rule invalidation accumulators (simulation statistics;
+        // pruned in synthesis — no readers there)
+        for (int k = 0; k < 7; k++)
+            dInvRule[k] = 0;
 
         // FA search FSM (only active when activeFA)
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
@@ -822,19 +835,25 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                                 for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                                     if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
                                         muxInReg[p].indexIn == searchHitRow[r] &&
-                                        muxInReg[p].evictWay == searchHitWay[r])
+                                        muxInReg[p].evictWay == searchHitWay[r]) begin
                                         searchResultValid[r] <= FALSE;
+                                        dInvRule[0]++;
+                                    end
                                 end
                             end
                             else if (searchRow[r] > 0) begin
                                 for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                                     if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
-                                        muxInReg[p].indexIn == (searchRow[r] - 1))
+                                        muxInReg[p].indexIn == (searchRow[r] - 1)) begin
                                         searchResultValid[r] <= FALSE;
+                                        dInvRule[1]++;
+                                    end
                                 end
                             end
-                            if (searchMissWriteDetected[r] && !searchResultHit[r])
+                            if (searchMissWriteDetected[r] && !searchResultHit[r]) begin
                                 searchResultValid[r] <= FALSE;
+                                dInvRule[2]++;
+                            end
                         end
                         else begin
                             searchRow[r] <= searchRow[r] + 1;
@@ -855,16 +874,20 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                             if (!searchResultHit[r]) begin
                                 for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                                     if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
-                                        muxInReg[p].indexIn == DCacheIndexPath'(DCACHE_FA_ROW_NUM - 1))
+                                        muxInReg[p].indexIn == DCacheIndexPath'(DCACHE_FA_ROW_NUM - 1)) begin
                                         searchResultValid[r] <= FALSE;
+                                        dInvRule[3]++;
+                                    end
                                 end
                             end
                             else begin
                                 for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                                     if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
                                         muxInReg[p].indexIn == searchHitRow[r] &&
-                                        muxInReg[p].evictWay == searchHitWay[r])
+                                        muxInReg[p].evictWay == searchHitWay[r]) begin
                                         searchResultValid[r] <= FALSE;
+                                        dInvRule[4]++;
+                                    end
                                 end
                             end
                         end
@@ -873,8 +896,10 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                                 for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                                     if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
                                         muxInReg[p].indexIn == searchHitRow[r] &&
-                                        muxInReg[p].evictWay == searchHitWay[r])
+                                        muxInReg[p].evictWay == searchHitWay[r]) begin
                                         searchResultValid[r] <= FALSE;
+                                        dInvRule[5]++;
+                                    end
                                 end
                             end
                         end
@@ -884,8 +909,10 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                                     muxInReg[p].tagDataIn == searchReqTag[r])
                                     searchMissWriteDetected[r] <= TRUE;
                             end
-                            if (searchMissWriteDetected[r] && !searchResultHit[r])
+                            if (searchMissWriteDetected[r] && !searchResultHit[r]) begin
                                 searchResultValid[r] <= FALSE;
+                                dInvRule[6]++;
+                            end
                         end
 
                         if (currentReqValid[r]) begin
@@ -926,6 +953,13 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                     default: searchState[r] <= SEARCH_IDLE;
                 endcase
             end
+        end
+
+        for (int k = 0; k < 7; k++) begin
+            if (port.rst)
+                statInvRule[k] <= '0;
+            else
+                statInvRule[k] <= statInvRule[k] + dInvRule[k];
         end
 
         // FA perf counters (only when activeFA)
@@ -1481,6 +1515,13 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     DataPath statCyclesFA;             // cycles with activeFA
     DataPath statCyclesSearchActive;   // FA cycles with any search in ACTIVE
 
+    // Replay-pass cause breakdown (FA mode; index [0]=load, [1]=store class)
+    DataPath statReplayBlock[2];       // search not DONE yet
+    DataPath statReplayMismatch[2];    // DONE, but for a different tag
+    DataPath statReplayInvalid[2];     // DONE, tag matches, result miss/invalid
+    DataPath statReplayMSHRWait[2];    // DONE hit, waiting on own MSHR data
+    DataPath statReplaySA[2];          // SA-mode mshrConflict passthrough
+
     SearchState searchStatePrev[DCACHE_LSU_PORT_NUM];
 
     always_ff @(posedge port.clk) begin
@@ -1501,6 +1542,13 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             statMuxGuardReplay <= '0;
             statCyclesFA <= '0;
             statCyclesSearchActive <= '0;
+            for (int c = 0; c < 2; c++) begin
+                statReplayBlock[c] <= '0;
+                statReplayMismatch[c] <= '0;
+                statReplayInvalid[c] <= '0;
+                statReplayMSHRWait[c] <= '0;
+                statReplaySA[c] <= '0;
+            end
             for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++)
                 searchStatePrev[i] <= SEARCH_IDLE;
         end
@@ -1518,8 +1566,19 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                         else dStoreHit++;
                     end
                     else if (muxTagOut[r].mshrConflict) begin
-                        if (r < DCACHE_LSU_READ_PORT_NUM) dLoadReplay++;
+                        automatic int cls = (r < DCACHE_LSU_READ_PORT_NUM) ? 0 : 1;
+                        if (cls == 0) dLoadReplay++;
                         else dStoreReplay++;
+                        if (!port.activeFA)
+                            statReplaySA[cls] <= statReplaySA[cls] + 1;
+                        else if (searchState[r] != SEARCH_DONE)
+                            statReplayBlock[cls] <= statReplayBlock[cls] + 1;
+                        else if (searchReqTag[r] != capturedReqTag[r])
+                            statReplayMismatch[cls] <= statReplayMismatch[cls] + 1;
+                        else if (searchResultHit[r] && searchResultValid[r])
+                            statReplayMSHRWait[cls] <= statReplayMSHRWait[cls] + 1;
+                        else
+                            statReplayInvalid[cls] <= statReplayInvalid[cls] + 1;
                     end
                     else begin
                         if (r < DCACHE_LSU_READ_PORT_NUM) dLoadMiss++;
@@ -1600,7 +1659,18 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                 100.0 * real'(statCyclesSearchActive) / real'(statCyclesFA));
             $display("Searches started: %0d, abandoned from DONE (stale/conflict): %0d",
                 statSearchStarted, statSearchAbandoned);
+            $display("Replay causes  load : block %0d, mismatch %0d, invalid %0d, mshrWait %0d",
+                statReplayBlock[0], statReplayMismatch[0],
+                statReplayInvalid[0], statReplayMSHRWait[0]);
+            $display("Replay causes  store: block %0d, mismatch %0d, invalid %0d, mshrWait %0d",
+                statReplayBlock[1], statReplayMismatch[1],
+                statReplayInvalid[1], statReplayMSHRWait[1]);
+            $display("Invalidation rules R0..R6: %0d %0d %0d %0d %0d %0d %0d",
+                statInvRule[0], statInvRule[1], statInvRule[2], statInvRule[3],
+                statInvRule[4], statInvRule[5], statInvRule[6]);
         end
+        $display("SA-mode replay passes: load %0d, store %0d",
+            statReplaySA[0], statReplaySA[1]);
     end
 `endif
 
