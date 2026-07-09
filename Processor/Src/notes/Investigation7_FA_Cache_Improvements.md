@@ -1,0 +1,113 @@
+# Investigation 7: FA Cache (HybDCache FA subset) — Improvement Plan
+
+Date: 2026-07-09. Scope: the FA controller inside HybDCache.sv (search FSM
+~lines 660-900, serve mux ~1041-1155, overrides ~1160-1290, global LRU
+~174-225, FA miss-handler paths, arbiter FA gating ~516-530). Grounded in
+the SRAM-verification session's findings and the FibonacciFA_Steady
+measurements (SA kernel 44,346 cyc vs FA kernel 247,788 cyc = 5.6×, was
+108,128 = 2.4× before the same-index interlock).
+
+## Summary judgment
+
+The FA implementation works (test-hyb green, correct data under the SRAM
+corruption model) but is structured as a patch stack around one central
+mis-design: the search is keyed to (LSU port, tag) instead of to an
+address-keyed transaction. Most of the accumulated hacks (STALE_TIMEOUT,
+searchResultValid's six invalidation rules, DONE-camping, blind replay
+polling) are symptoms of that one choice. The improvement plan below is
+ordered so that cheap, high-information items come first and the big
+rework comes last, with everything before it still useful after it.
+
+## Priority 1 — Instrument before optimizing (small)
+
+FA cycle counts are hypersensitive to layout (same kernel measured 108k
+and 482k cycles across two builds differing only in return-code
+encoding). Before tuning, add proper counters (searches started /
+completed / invalidated-by-rule / stale-timeouts; serves; replay passes
+per load; store arbiter-block cycles; MSHR wait cycles). The existing
+real/unique hit counters are unreliable at multi-row (see
+fadcache-hit-counters-unreliable memory): they attribute another
+address's search result to the sampled request and count replay passes
+as unique accesses. Fix: count at serve time only, keyed by the served
+request. Without this, hit-rate-driven decisions are steering on noise.
+
+## Priority 2 — FA-precise same-index interlock (small-medium, ~2.3× FA steady-state)
+
+The interlock compares `indexIn`, which in FA mode has only
+FA_ROW_NUM=8 values, so stores/loads serialize far too often (FA kernel
+108k → 248k cycles when the interlock landed). The mux knows the load's
+true target at serve time (searchHitRow/searchHitWay) and the writer's
+true target (indexIn + writeWay): compare row+way instead of index for
+FA-mode pairs, and defer stores on FA row+way match only. SA mode keeps
+the current index compare (correct there).
+
+## Priority 3 — Early-exit + MRU-first search (medium, biggest latency win)
+
+The search FSM always walks all 8 rows even when row 0 hits; hit latency
+is ROWS+2 cycles unconditionally. Two standard serial-lookup-cache
+techniques:
+- Early exit: transition ACTIVE→DONE as soon as a hit is found (a miss
+  still needs all rows). Hit latency becomes hitRow+2.
+- MRU-first ordering: search rows in an order derived from the global
+  LRU state so hot lines are found in 1-2 rows. With early exit, average
+  hit latency drops from 10 to ~3-4 cycles.
+Optionally later: a small partial-tag filter (2-4 bits per entry, flops)
+to skip rows that cannot hit, which also shortens miss determination.
+
+## Priority 4 — Close the MSHR victim-read window (small-medium, correctness)
+
+Residual from the interlock work: an MSHR victim/flush READ colliding
+with a same-index store write captures a garbage victim (wrong writeback
+address/data on silicon). Fix at the miss handler: snoop same-index
+writes during the read window (VICTIM_REQUEST grant → RECEIVE_DATA) and
+loop back to VICTIM_REQUEST when one occurred. Retry is cheap and rare.
+Also fix the FA-VICTIM debug monitor's stage skew (tag arrays are
+ADDR-stage-addressed; the monitor samples TAG-stage registers).
+
+## Priority 5 — Unserialize misses via eviction reservation (medium, MLP win)
+
+GENUINE MISS currently requires !mshrConflict (no other MSHR active), so
+miss-level parallelism is 1. The root cause was two MSHRs capturing the
+same globalEvictEntry. Generalize the tagValidBitmap speculative-set
+trick: at initMSHR, atomically mark the claimed entry MRU in the global
+LRU (or keep a small per-MSHR "reserved entry" CAM checked by the evict
+selector) so the next miss picks a different victim. Then drop the
+!mshrConflict term and let both MSHRs run.
+
+## Priority 6 — The big rework: address-keyed search table (large)
+
+Replace the per-port (port, tag)-keyed FSM with a small search-status
+table (2-4 entries), allocated by address like MSHRs:
+- A load/store that needs a search allocates (or attaches to) an entry;
+  duplicates attach instead of thrashing.
+- ReplayQueue holds requesters until the entry completes, exactly as it
+  already holds loads on mshrPhase — the wakeup plumbing exists.
+- Search results live in the table, not in per-port registers, so
+  nothing camps in DONE waiting for "its" tag to come back
+  (STALE_TIMEOUT and the tag-mismatch rules disappear), orphaned
+  searches from flushed loads just expire, and most of the six
+  searchResultValid invalidation rules reduce to one precise rule
+  (invalidate on write to the recorded hit row+way).
+- Searches from different entries can interleave rows on the tag port
+  (the port is only needed one cycle per row), restoring load MLP.
+This subsumes the DONE-camping, polling, and livelock machinery — the
+FaDCache evaluation identified it as the root architectural issue.
+
+## Smaller items
+- Arbiter FA gating hardcodes `mshrCacheReq[0] || mshrCacheReq[1]`
+  (HybDCache.sv ~523, FaDCache same): breaks silently if
+  CONF_DCACHE_MSHR_NUM changes. Loop over MSHR_NUM.
+- Mode-switch flush (~2,931 cycles) does read then invalidate serially
+  per way×index; the two accesses could be pipelined across the two
+  array ports to nearly halve switch time. Only matters if switching
+  becomes frequent.
+- Store path in FA: a store's own 8-cycle search bounds store commit
+  throughput; with the search table (P6), stores can attach to an
+  existing search for the same line.
+- Plain DCache.sv: SA flush is still way-0-only and `isFlushReq` is
+  dead (pre-existing, Investigation 2) — separate fix, not FA.
+
+## Measurement targets (after P2+P3, before P6)
+- FibonacciFA_Steady FA kernel: expect ~248k → well under 100k cycles.
+- Add a pointer-chase / strided kernel to separate hit-latency effects
+  from miss-serialization effects (P5).
