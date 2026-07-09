@@ -507,10 +507,49 @@ module HybDCacheArbiter(HybDCacheIF.HybDCacheArbiter port);
     DCacheArrayPortIndex   cacheArrayOutSel[DCACHE_MUX_PORT_NUM];
     logic                  cacheArrayInGrant[DCACHE_ARRAY_PORT_NUM];
 
+    // Same-index interlock classification (see the grant loop)
+    DCacheIndexPath reqIndex[DCACHE_MUX_PORT_NUM];
+    logic reqIsWriter[DCACHE_MUX_PORT_NUM];
+    logic conflict;
+
+    // Store deferral: a colliding store is denied for at most ONE cycle.
+    // On the next cycle it is granted even if the collision persists and
+    // the colliding load yields instead (forced replay at the mux). This
+    // alternation guarantees forward progress for both sides: pure store
+    // denial starves committed stores under a same-index load stream
+    // (breaking recovery/ordering-sensitive sequences), and pure
+    // load-yielding livelocks loads under a store stream.
+    logic storeDeferred;
+    logic storeDenied;
+    always_ff @(posedge port.clk) begin
+        if (port.rst)
+            storeDeferred <= FALSE;
+        else
+            storeDeferred <= storeDenied;
+    end
+
     always_comb begin
         for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
             cacheArrayOutSel[r] = '0;
             grant[r] = FALSE;
+        end
+        storeDenied = FALSE;
+
+        // Classify requesters for the same-index interlock.
+        // Loads only read; the store port writes on a tag hit; an MSHR
+        // access writes iff it asserts tagWE/dataWE (victim and flush
+        // reads stay read-only).
+        for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
+            if (r < DCACHE_LSU_PORT_NUM) begin
+                reqIndex[r] = port.lsuMuxIn[r].indexIn;
+                reqIsWriter[r] = (r >= DCACHE_LSU_READ_PORT_NUM);
+            end
+            else begin
+                reqIndex[r] = port.mshrCacheMuxIn[r - DCACHE_LSU_PORT_NUM].indexIn;
+                reqIsWriter[r] =
+                    port.mshrCacheMuxIn[r - DCACHE_LSU_PORT_NUM].tagWE ||
+                    port.mshrCacheMuxIn[r - DCACHE_LSU_PORT_NUM].dataWE;
+            end
         end
 
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
@@ -540,6 +579,36 @@ module HybDCacheArbiter(HybDCacheIF.HybDCacheArbiter port);
                 continue;
             for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
                 if (req[r]) begin
+                    // Same-index interlock: an SRAM macro returns undefined
+                    // read data when the other port writes the same address
+                    // in the same cycle. The FPGA BRAM returned old data,
+                    // which the design used to rely on (e.g. a load hit
+                    // reading a line while the store port writes other
+                    // bytes of it).
+                    conflict = FALSE;
+                    // Only the STORE is ever denied here (it retries via
+                    // StoreCommitter; the write is acked only on grant, so
+                    // ordering is preserved). Loads are never denied (the
+                    // pipeline assumes load grants) and MSHRs are never
+                    // denied (their denial breaks replay/ordering-sensitive
+                    // sequences). Load collisions with same-index MSHR
+                    // writes are handled at the mux instead: the load is
+                    // forced to replay via mshrConflict and the write
+                    // proceeds.
+                    if (r >= DCACHE_LSU_READ_PORT_NUM &&
+                        r < DCACHE_LSU_PORT_NUM && !storeDeferred) begin
+                        for (int g = 0; g < DCACHE_MUX_PORT_NUM; g++) begin
+                            if (grant[g] && reqIndex[g] == reqIndex[r]) begin
+                                conflict = TRUE;
+                                storeDenied = TRUE;
+`ifdef RSD_SRAM_CONTENTION_DEBUG
+                                $display("[ARB-STORE-DENY @%0t] idx=%0h vsGranted=%0d", $time, reqIndex[r], g);
+`endif
+                            end
+                        end
+                    end
+                    if (conflict)
+                        continue;
                     req[r] = FALSE;
                     grant[r] = TRUE;
                     cacheArrayInSel[p] = r;
@@ -1100,6 +1169,29 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             end
         end
 
+
+        // Same-index write guard (SRAM macro semantics): if another array
+        // port performs an MSHR write to this load's index in the same TAG
+        // cycle, the load's tag/data reads are undefined with SRAM macros.
+        // Force a replay via mshrConflict (the standard blocked-load path);
+        // the next pass reads cleanly. Stores are held off at the arbiter;
+        // MSHR writes must not be stalled there (denying them starves the
+        // refill that same-index loads are spinning on), so the load yields.
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            if (portInRegGrantTagStg[p] &&
+                portInRegTagStg[p] < DCACHE_LSU_READ_PORT_NUM) begin
+                for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                    if (q != p && portInRegGrantTagStg[q] &&
+                        (muxInReg[q].tagWE || muxInReg[q].dataWE ||
+                         muxInReg[q].dataWE_OnTagHit) &&
+                        muxInReg[q].indexIn == muxInReg[p].indexIn) begin
+                        muxTagOut[portInRegTagStg[p]].tagHit = FALSE;
+                        muxTagOut[portInRegTagStg[p]].mshrConflict = TRUE;
+                    end
+                end
+            end
+        end
+
         // --- TAG stage: data array inputs ---
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             port.dataArrayDataIn[p]    = muxInReg[p].dataDataIn;
@@ -1246,6 +1338,90 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             port.mshrCacheMuxDataOut[r] = muxDataOut[r + DCACHE_LSU_PORT_NUM];
         end
     end
+
+`ifdef RSD_SRAM_CONTENTION_DEBUG
+    // Consumed-collision monitors: print when an array read whose result is
+    // actually consumed (FA load serve, MSHR victim/flush capture, FA search
+    // tag scan) collides with a same-row write in the same cycle — the case
+    // where an SRAM macro returns undefined data. Fires at the TAG-stage
+    // edge, the same simulation time as the RAM model's corruption events.
+    // Writer identity: muxPort 0..LSU_READ-1 = load, LSU_WRITE = store,
+    // >= DCACHE_LSU_PORT_NUM = MSHR.
+    always_ff @(posedge port.clk) begin
+        logic serveRead;
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            // (1) FA load serve: data array read redirected to hit row/way
+            serveRead = 1'b0;
+            for (int r = 0; r < DCACHE_LSU_READ_PORT_NUM; r++) begin
+                if (port.activeFA && DCACHE_FA_ROW_NUM > 1 &&
+                    searchState[r] == SEARCH_DONE && currentReqValid[r] &&
+                    searchResultHit[r] && searchResultValid[r] &&
+                    (searchReqTag[r] == capturedReqTag[r]) &&
+                    (!mshrAddrHit[p] || mshrReadHit[p]) &&
+                    portInRegTagStg[p] == r && portInRegGrantTagStg[p])
+                    serveRead = 1'b1;
+            end
+            if (serveRead) begin
+                for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                    if (q != p && port.dataArrayWE[q] &&
+                        port.dataArrayIndexIn[q] == port.dataArrayIndexIn[p])
+                        $display("[FA-SERVE-DATA-COLLISION @%0t] readPort=%0d row=%0h way=%0d writerPort=%0d writerWay=%0d writerMux=%0d",
+                            $time, p, port.dataArrayIndexIn[p], port.dataArrayReadWay[p],
+                            q, port.dataArrayWriteWay[q], portInRegTagStg[q]);
+                end
+                if (port.dataArrayWE[p])
+                    $display("[FA-SERVE-OWNWRITE @%0t] readPort=%0d row=%0h way=%0d",
+                        $time, p, port.dataArrayIndexIn[p], port.dataArrayReadWay[p]);
+            end
+
+            // (2) MSHR victim/flush capture: tag+data reads consumed in
+            // RECEIVE_TAG/RECEIVE_DATA phases (victimAddr and writeback line)
+            if (portInRegGrantTagStg[p] && portInRegTagStg[p] >= DCACHE_LSU_PORT_NUM &&
+                (muxInReg[p].isVictimEviction || muxInReg[p].isFlushReq) &&
+                !muxInReg[p].tagWE) begin
+                for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                    if (q != p && port.tagArrayWE[q] &&
+                        port.tagArrayIndexIn[q] == port.tagArrayIndexIn[p])
+                        $display("[FA-VICTIM-TAG-COLLISION @%0t] readPort=%0d row=%0h writerPort=%0d writerMux=%0d",
+                            $time, p, port.tagArrayIndexIn[p], q, portInRegTagStg[q]);
+                    if (q != p && port.dataArrayWE[q] &&
+                        port.dataArrayIndexIn[q] == port.dataArrayIndexIn[p])
+                        $display("[FA-VICTIM-DATA-COLLISION @%0t] readPort=%0d row=%0h writerPort=%0d writerMux=%0d",
+                            $time, p, port.dataArrayIndexIn[p], q, portInRegTagStg[q]);
+                end
+            end
+        end
+
+        // (4) SA-mode load read vs cross-port write to the same row: the
+        // classic same-line load/store overlap. Safe on read-first BRAM
+        // (the load's bytes are not being written), undefined on the macro.
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            if (!port.activeFA && portInRegGrantTagStg[p] &&
+                portInRegTagStg[p] < DCACHE_LSU_READ_PORT_NUM &&
+                !muxInReg[p].tagWE && !port.dataArrayWE[p]) begin
+                for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                    if (q != p && port.dataArrayWE[q] &&
+                        port.dataArrayIndexIn[q] == port.dataArrayIndexIn[p])
+                        $display("[SA-LOAD-DATA-COLLISION @%0t] readPort=%0d row=%0h hit=%b writerPort=%0d writerMux=%0d",
+                            $time, p, port.dataArrayIndexIn[p], repIsHit[p], q, portInRegTagStg[q]);
+                end
+            end
+        end
+
+        // (3) FA search scan: tag read on the locked port vs tag writes on
+        // the other port (a corrupted compare can cause false hit/miss)
+        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
+            if (port.activeFA && DCACHE_FA_ROW_NUM > 1 && searchState[r] == SEARCH_ACTIVE) begin
+                for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                    if (q != searchArrayPort[r] && port.tagArrayWE[q] &&
+                        port.tagArrayIndexIn[q] == port.tagArrayIndexIn[searchArrayPort[r]])
+                        $display("[FA-SEARCH-TAG-COLLISION @%0t] searchLsuPort=%0d row=%0h writerPort=%0d writerMux=%0d",
+                            $time, r, port.tagArrayIndexIn[searchArrayPort[r]], q, portInRegTagStg[q]);
+                end
+            end
+        end
+    end
+`endif
 
 endmodule : HybDCacheMux
 

@@ -156,9 +156,12 @@ input
 
     modport DCacheArrayPortArbiter(
     input
+        clk, rst,
         lsuCacheReq,
         mshrCacheReq,
         dcFlushing,
+        lsuMuxIn,
+        mshrCacheMuxIn,   // for the same-index interlock
     output
         lsuCacheGrt,
         mshrCacheGrt,

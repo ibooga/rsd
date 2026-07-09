@@ -327,11 +327,50 @@ module DCacheArrayPortArbiter(DCacheIF.DCacheArrayPortArbiter port);
     DCacheArrayPortIndex   cacheArrayOutSel[DCACHE_MUX_PORT_NUM];
     logic                  cacheArrayInGrant[DCACHE_ARRAY_PORT_NUM];
 
+    // Same-index interlock classification (see the grant loop)
+    DCacheIndexPath reqIndex[DCACHE_MUX_PORT_NUM];
+    logic reqIsWriter[DCACHE_MUX_PORT_NUM];
+    logic conflict;
+
+    // Store deferral: a colliding store is denied for at most ONE cycle.
+    // On the next cycle it is granted even if the collision persists and
+    // the colliding load yields instead (forced replay at the mux). This
+    // alternation guarantees forward progress for both sides: pure store
+    // denial starves committed stores under a same-index load stream
+    // (breaking recovery/ordering-sensitive sequences), and pure
+    // load-yielding livelocks loads under a store stream.
+    logic storeDeferred;
+    logic storeDenied;
+    always_ff @(posedge port.clk) begin
+        if (port.rst)
+            storeDeferred <= FALSE;
+        else
+            storeDeferred <= storeDenied;
+    end
+
     always_comb begin
         // Clear
         for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
             cacheArrayOutSel[r] = '0;
             grant[r] = FALSE;
+        end
+        storeDenied = FALSE;
+
+        // Classify requesters for the same-index interlock.
+        // Loads only read; the store port writes on a tag hit; an MSHR
+        // access writes iff it asserts tagWE/dataWE (victim and flush
+        // reads stay read-only).
+        for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
+            if (r < DCACHE_LSU_PORT_NUM) begin
+                reqIndex[r] = port.lsuMuxIn[r].indexIn;
+                reqIsWriter[r] = (r >= DCACHE_LSU_READ_PORT_NUM);
+            end
+            else begin
+                reqIndex[r] = port.mshrCacheMuxIn[r - DCACHE_LSU_PORT_NUM].indexIn;
+                reqIsWriter[r] =
+                    port.mshrCacheMuxIn[r - DCACHE_LSU_PORT_NUM].tagWE ||
+                    port.mshrCacheMuxIn[r - DCACHE_LSU_PORT_NUM].dataWE;
+            end
         end
 
         // Merge inputs.
@@ -354,6 +393,33 @@ module DCacheArrayPortArbiter(DCacheIF.DCacheArrayPortArbiter port);
             cacheArrayInSel[p] = '0;
             for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
                 if (req[r]) begin
+                    // Same-index interlock: an SRAM macro returns undefined
+                    // read data when the other port writes the same address
+                    // in the same cycle. The FPGA BRAM returned old data,
+                    // which the design used to rely on (e.g. a load hit
+                    // reading a line while the store port writes other
+                    // bytes of it).
+                    conflict = FALSE;
+                    // Only the STORE is ever denied here (it retries via
+                    // StoreCommitter; the write is acked only on grant, so
+                    // ordering is preserved). Loads are never denied (the
+                    // pipeline assumes load grants) and MSHRs are never
+                    // denied (their denial breaks replay/ordering-sensitive
+                    // sequences). Load collisions with same-index MSHR
+                    // writes are handled at the mux instead: the load is
+                    // forced to replay via mshrConflict and the write
+                    // proceeds.
+                    if (r >= DCACHE_LSU_READ_PORT_NUM &&
+                        r < DCACHE_LSU_PORT_NUM && !storeDeferred) begin
+                        for (int g = 0; g < DCACHE_MUX_PORT_NUM; g++) begin
+                            if (grant[g] && reqIndex[g] == reqIndex[r]) begin
+                                conflict = TRUE;
+                                storeDenied = TRUE;
+                            end
+                        end
+                    end
+                    if (conflict)
+                        continue;
                     req[r] = FALSE;
                     grant[r] = TRUE;
                     cacheArrayInSel[p] = r;
@@ -561,6 +627,29 @@ module DCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             muxTagOut[r].mshrReadData = mshrReadData[ portOutRegTagStg[r] ];
         end
 
+
+
+        // Same-index write guard (SRAM macro semantics): if another array
+        // port performs an MSHR write to this load's index in the same TAG
+        // cycle, the load's tag/data reads are undefined with SRAM macros.
+        // Force a replay via mshrConflict (the standard blocked-load path);
+        // the next pass reads cleanly. Stores are held off at the arbiter;
+        // MSHR writes must not be stalled there (denying them starves the
+        // refill that same-index loads are spinning on), so the load yields.
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            if (portInRegGrantTagStg[p] &&
+                portInRegTagStg[p] < DCACHE_LSU_READ_PORT_NUM) begin
+                for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                    if (q != p && portInRegGrantTagStg[q] &&
+                        (muxInReg[q].tagWE || muxInReg[q].dataWE ||
+                         muxInReg[q].dataWE_OnTagHit) &&
+                        muxInReg[q].indexIn == muxInReg[p].indexIn) begin
+                        muxTagOut[portInRegTagStg[p]].tagHit = FALSE;
+                        muxTagOut[portInRegTagStg[p]].mshrConflict = TRUE;
+                    end
+                end
+            end
+        end
 
         // Data array inputs
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin

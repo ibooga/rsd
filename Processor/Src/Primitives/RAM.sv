@@ -118,7 +118,13 @@ module BlockDualPortRAM #(
         logic [31:0] r;
         for (int b = 0; b < ENTRY_BIT_SIZE; b++) begin
             if (b % 32 == 0)
+`ifdef RSD_SRAM_CONTENTION_DEBUG
+                // Recognizable taint value instead of random: corrupted data
+                // consumed by the program shows up as 0xDEADBEEF-derived.
+                r = 32'hDEADBEEF;
+`else
                 r = $urandom();
+`endif
             v[b] = r[b % 32];
         end
         return v;
@@ -274,7 +280,13 @@ module BlockTrueDualPortRAM #(
         logic [31:0] r;
         for (int b = 0; b < ENTRY_BIT_SIZE; b++) begin
             if (b % 32 == 0)
+`ifdef RSD_SRAM_CONTENTION_DEBUG
+                // Recognizable taint value instead of random: corrupted data
+                // consumed by the program shows up as 0xDEADBEEF-derived.
+                r = 32'hDEADBEEF;
+`else
                 r = $urandom();
+`endif
             v[b] = r[b % 32];
         end
         return v;
@@ -485,7 +497,13 @@ module BlockTrueDualPortRAM_ByteWE #(
         logic [31:0] r;
         for (int b = 0; b < ENTRY_BIT_SIZE; b++) begin
             if (b % 32 == 0)
+`ifdef RSD_SRAM_CONTENTION_DEBUG
+                // Recognizable taint value instead of random: corrupted data
+                // consumed by the program shows up as 0xDEADBEEF-derived.
+                r = 32'hDEADBEEF;
+`else
                 r = $urandom();
+`endif
             v[b] = r[b % 32];
         end
         return v;

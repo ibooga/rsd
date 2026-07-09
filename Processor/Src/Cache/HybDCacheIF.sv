@@ -170,9 +170,11 @@ input
     // Combined arbiter (SA + FA logic, selects on activeFA)
     modport HybDCacheArbiter(
     input
+        clk, rst,
         activeFA,
         lsuCacheReq, mshrCacheReq, dcFlushing,
         pendingSearchActive, searchPortBusy,
+        lsuMuxIn, mshrCacheMuxIn,   // for the same-index interlock
     output
         lsuCacheGrt, mshrCacheGrt,
         cacheArrayInSel, cacheArrayOutSel, cacheArrayInGrant

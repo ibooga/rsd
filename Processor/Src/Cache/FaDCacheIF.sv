@@ -167,11 +167,14 @@ input
 
     modport FaDCacheArrayPortArbiter(
     input
+        clk, rst,
         lsuCacheReq,
         mshrCacheReq,
         dcFlushing,
         pendingSearchActive,
         searchPortBusy,
+        lsuMuxIn,
+        mshrCacheMuxIn,   // for the same-index interlock
     output
         lsuCacheGrt,
         mshrCacheGrt,
