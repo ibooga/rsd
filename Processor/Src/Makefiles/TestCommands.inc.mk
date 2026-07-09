@@ -139,6 +139,7 @@ test-2: $(LEVEL2_TESTS)
 HYB_TESTS = \
 	test-CacheModeToggle \
 	test-FibonacciFA \
+	test-FibonacciFA_Steady \
 
 ifneq (,$(findstring RSD_USE_HYB_DCACHE,$(RSD_SRC_CFG)))
 test-hyb: $(HYB_TESTS)
@@ -152,6 +153,8 @@ test-CacheModeToggle:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/CacheModeToggle
 test-FibonacciFA:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/FibonacciFA
+test-FibonacciFA_Steady:
+	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/FibonacciFA_Steady
 
 test-RV32I-ControlTransfer:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/Asm/ControlTransfer
