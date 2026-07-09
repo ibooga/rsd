@@ -132,6 +132,27 @@ test-1: $(LEVEL1_TESTS)
 test-2: $(LEVEL2_TESTS)
 	@echo "==== Test Successful (test-2) ===="
 
+# Hybrid DCache tests (mcachectl-driven SA<->FA mode switching).
+# Only meaningful when the simulator was built with RSD_USE_HYB_DCACHE;
+# in other configs the mcachectl CSR reads back as written and the flush
+# fires without any FA controller, so these tests would pass vacuously.
+HYB_TESTS = \
+	test-CacheModeToggle \
+	test-FibonacciFA \
+
+ifneq (,$(findstring RSD_USE_HYB_DCACHE,$(RSD_SRC_CFG)))
+test-hyb: $(HYB_TESTS)
+	@echo "==== Test Successful (test-hyb) ===="
+else
+test-hyb:
+	@echo "test-hyb skipped: build RSD_SRC_CFG does not define RSD_USE_HYB_DCACHE."
+endif
+
+test-CacheModeToggle:
+	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/CacheModeToggle
+test-FibonacciFA:
+	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/FibonacciFA
+
 test-RV32I-ControlTransfer:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/Asm/ControlTransfer
 test-RV32I-IntRegImm:

@@ -1,0 +1,6 @@
+(#1) Initial state, mode=0
+Switching to FA mode...
+(#2) After FA toggle, mode=1
+Switching to SA mode...
+(#3) After SA toggle, mode=0
+Done!
