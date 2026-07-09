@@ -629,6 +629,38 @@ module HybDCacheArbiter(HybDCacheIF.HybDCacheArbiter port);
             port.mshrCacheGrt[r] = grant[r + DCACHE_LSU_PORT_NUM];
     end
 
+`ifndef RSD_SYNTHESIS
+    // Arbiter statistics (simulation only)
+    DataPath statStoreDeferrals;      // same-index interlock store denials
+    DataPath statStoreFABlockCycles;  // FA gating: store request suppressed
+    logic anyMshrReqStat;
+
+    always_ff @(posedge port.clk) begin
+        if (port.rst) begin
+            statStoreDeferrals <= '0;
+            statStoreFABlockCycles <= '0;
+        end
+        else begin
+            if (storeDenied)
+                statStoreDeferrals <= statStoreDeferrals + 1;
+            anyMshrReqStat = 1'b0;
+            for (int m = 0; m < MSHR_NUM; m++)
+                if (port.mshrCacheReq[m])
+                    anyMshrReqStat = 1'b1;
+            for (int r = DCACHE_LSU_READ_PORT_NUM; r < DCACHE_LSU_PORT_NUM; r++) begin
+                if (port.activeFA && port.lsuCacheReq[r] &&
+                    (port.pendingSearchActive[r] || anyMshrReqStat))
+                    statStoreFABlockCycles <= statStoreFABlockCycles + 1;
+            end
+        end
+    end
+
+    final begin
+        $display("Arbiter: store deferrals (same-index interlock): %0d", statStoreDeferrals);
+        $display("Arbiter: store FA-gating block cycles: %0d", statStoreFABlockCycles);
+    end
+`endif
+
 endmodule : HybDCacheArbiter
 
 
@@ -1419,6 +1451,155 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                             $time, r, port.tagArrayIndexIn[searchArrayPort[r]], q, portInRegTagStg[q]);
                 end
             end
+        end
+    end
+`endif
+
+`ifndef RSD_SYNTHESIS
+    // =========================================================================
+    // Serve-time statistics (simulation only)
+    //
+    // Counted at the point the pipeline consumes results (final muxTagOut of
+    // a granted LSU request at TAG stage), so replay passes and stale search
+    // results cannot be misattributed — the real*/unique* counters above
+    // have that defect at multi-row (they sample per-port search state
+    // without checking the request's tag and count replay passes as unique
+    // accesses; see fadcache-hit-counters-unreliable).
+    //
+    // Disposition of every granted LSU pass is exactly one of:
+    //   served hit      (tagHit)
+    //   miss allocation (!tagHit && !mshrConflict — proceeds to MSHR)
+    //   replay pass     (!tagHit && mshrConflict — blocked/invalid/guarded)
+    // =========================================================================
+    DataPath statServedLoadHit, statServedStoreHit;
+    DataPath statLoadMissAlloc, statStoreMissAlloc;
+    DataPath statLoadReplayPass, statStoreReplayPass;
+    DataPath statLoadBypassReady;      // granted loads with MSHR data ready
+    DataPath statSearchStarted;        // IDLE/DONE -> ACTIVE transitions
+    DataPath statSearchAbandoned;      // DONE -> IDLE (stale timeout or port conflict)
+    DataPath statMuxGuardReplay;       // load replays forced by the same-index write guard
+    DataPath statCyclesFA;             // cycles with activeFA
+    DataPath statCyclesSearchActive;   // FA cycles with any search in ACTIVE
+
+    SearchState searchStatePrev[DCACHE_LSU_PORT_NUM];
+
+    always_ff @(posedge port.clk) begin
+        int dLoadHit, dStoreHit, dLoadMiss, dStoreMiss;
+        int dLoadReplay, dStoreReplay, dBypass, dGuard;
+        int dStarted, dAbandoned;
+        int r;
+        if (port.rst) begin
+            statServedLoadHit <= '0;
+            statServedStoreHit <= '0;
+            statLoadMissAlloc <= '0;
+            statStoreMissAlloc <= '0;
+            statLoadReplayPass <= '0;
+            statStoreReplayPass <= '0;
+            statLoadBypassReady <= '0;
+            statSearchStarted <= '0;
+            statSearchAbandoned <= '0;
+            statMuxGuardReplay <= '0;
+            statCyclesFA <= '0;
+            statCyclesSearchActive <= '0;
+            for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++)
+                searchStatePrev[i] <= SEARCH_IDLE;
+        end
+        else begin
+            dLoadHit = 0; dStoreHit = 0; dLoadMiss = 0; dStoreMiss = 0;
+            dLoadReplay = 0; dStoreReplay = 0; dBypass = 0; dGuard = 0;
+            dStarted = 0; dAbandoned = 0;
+
+            // Disposition of every granted LSU pass
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (portInRegGrantTagStg[p] && portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
+                    r = portInRegTagStg[p];
+                    if (muxTagOut[r].tagHit) begin
+                        if (r < DCACHE_LSU_READ_PORT_NUM) dLoadHit++;
+                        else dStoreHit++;
+                    end
+                    else if (muxTagOut[r].mshrConflict) begin
+                        if (r < DCACHE_LSU_READ_PORT_NUM) dLoadReplay++;
+                        else dStoreReplay++;
+                    end
+                    else begin
+                        if (r < DCACHE_LSU_READ_PORT_NUM) dLoadMiss++;
+                        else dStoreMiss++;
+                    end
+                    if (r < DCACHE_LSU_READ_PORT_NUM &&
+                        muxTagOut[r].mshrAddrHit && muxTagOut[r].mshrReadHit)
+                        dBypass++;
+                    // Same-index write guard fired on this granted load
+                    if (r < DCACHE_LSU_READ_PORT_NUM && !muxTagOut[r].tagHit &&
+                        muxTagOut[r].mshrConflict) begin
+                        for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                            if (q != p && portInRegGrantTagStg[q] &&
+                                (muxInReg[q].tagWE || muxInReg[q].dataWE ||
+                                 muxInReg[q].dataWE_OnTagHit) &&
+                                muxInReg[q].indexIn == muxInReg[p].indexIn)
+                                dGuard++;
+                        end
+                    end
+                end
+            end
+
+            // Search FSM transitions (observed, not intrusive)
+            for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+                if (searchStatePrev[i] != SEARCH_ACTIVE && searchState[i] == SEARCH_ACTIVE)
+                    dStarted++;
+                if (searchStatePrev[i] == SEARCH_DONE && searchState[i] == SEARCH_IDLE)
+                    dAbandoned++;
+                searchStatePrev[i] <= searchState[i];
+            end
+
+            statServedLoadHit <= statServedLoadHit + dLoadHit;
+            statServedStoreHit <= statServedStoreHit + dStoreHit;
+            statLoadMissAlloc <= statLoadMissAlloc + dLoadMiss;
+            statStoreMissAlloc <= statStoreMissAlloc + dStoreMiss;
+            statLoadReplayPass <= statLoadReplayPass + dLoadReplay;
+            statStoreReplayPass <= statStoreReplayPass + dStoreReplay;
+            statLoadBypassReady <= statLoadBypassReady + dBypass;
+            statMuxGuardReplay <= statMuxGuardReplay + dGuard;
+            statSearchStarted <= statSearchStarted + dStarted;
+            statSearchAbandoned <= statSearchAbandoned + dAbandoned;
+
+            if (port.activeFA) begin
+                statCyclesFA <= statCyclesFA + 1;
+                for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+                    if (searchState[i] == SEARCH_ACTIVE) begin
+                        statCyclesSearchActive <= statCyclesSearchActive + 1;
+                        break;
+                    end
+                end
+            end
+        end
+    end
+
+    final begin
+        $display("");
+        $display("=== HybDCache Serve-Time Statistics ===");
+        $display("(Counted at TAG-stage consumption of granted LSU requests;");
+        $display(" replay passes and stale searches cannot be misattributed)");
+        $display("Load  : hits %0d, miss allocations %0d, replay passes %0d",
+            statServedLoadHit, statLoadMissAlloc, statLoadReplayPass);
+        $display("Store : hits %0d, miss allocations %0d, replay passes %0d",
+            statServedStoreHit, statStoreMissAlloc, statStoreReplayPass);
+        if (statServedLoadHit + statLoadMissAlloc > 0)
+            $display("Load hit rate (hits/(hits+allocs)): %0.2f%%",
+                100.0 * real'(statServedLoadHit) /
+                real'(statServedLoadHit + statLoadMissAlloc));
+        if (statServedStoreHit + statStoreMissAlloc > 0)
+            $display("Store hit rate (hits/(hits+allocs)): %0.2f%%",
+                100.0 * real'(statServedStoreHit) /
+                real'(statServedStoreHit + statStoreMissAlloc));
+        $display("Load passes with MSHR bypass ready: %0d", statLoadBypassReady);
+        $display("Same-index write-guard load replays: %0d", statMuxGuardReplay);
+        if (statCyclesFA > 0) begin
+            $display("--- FA mode ---");
+            $display("FA cycles: %0d (search ACTIVE in %0d = %0.1f%%)",
+                statCyclesFA, statCyclesSearchActive,
+                100.0 * real'(statCyclesSearchActive) / real'(statCyclesFA));
+            $display("Searches started: %0d, abandoned from DONE (stale/conflict): %0d",
+                statSearchStarted, statSearchAbandoned);
         end
     end
 `endif

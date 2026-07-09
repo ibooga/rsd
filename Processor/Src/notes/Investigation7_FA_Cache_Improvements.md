@@ -111,3 +111,36 @@ FaDCache evaluation identified it as the root architectural issue.
 - FibonacciFA_Steady FA kernel: expect ~248k → well under 100k cycles.
 - Add a pointer-chase / strided kernel to separate hit-latency effects
   from miss-serialization effects (P5).
+
+## Measured results (serve-time instrumentation, 2026-07-09)
+
+FibonacciFA_Steady, whole run (SA kernel + switch + FA kernel; FA portion
+253,706 cycles):
+
+- Hit rates are NOT the problem: 98.74% load / 99.27% store (serve-time
+  counting). The cache holds the working set; all cost is serve-path
+  overhead.
+- **Stores are the bottleneck, not loads**: 138,194 store replay passes
+  for 16,807 served stores (8.2 granted-and-replayed passes per store),
+  plus 100,324 store arbiter-block cycles (FA gating). Loads are
+  comparatively healthy: 12,225 replay passes for 12,626 hits (~1/load).
+- **Search churn**: 16,244 searches started for ~29,700 serves; 8,078
+  abandoned from DONE (half of all searches). Under dense two-port
+  traffic the searches chronically invalidate each other: long 8-row
+  ACTIVE windows plus the conservative invalidation rules leave the
+  store's result invalid at serve time, forcing retry -> new 8-cycle
+  search -> invalidated again. Search ACTIVE in 41.7% of FA cycles.
+- The same-index interlock is NOT a major cost: 4,021 store deferrals +
+  44 guard replays. Priority 2 (FA-precise interlock) is demoted to
+  minor. The v5-vs-v3 kernel difference (248k vs 108k cycles) is not
+  explained by deferral count — the serve-path feedback loop is chaotic
+  (also seen as 108k-vs-482k layout sensitivity), so only structural
+  fixes stabilize it.
+
+Revised priority order: (1) store serve path + invalidation-rule
+robustness — add per-rule invalidation counters to pinpoint which rule
+fires at this scale, then narrow it; (2) early-exit + MRU-first search
+(shorter ACTIVE windows shrink both latency and the invalidation
+exposure window); (3) eviction reservation; (4) search-table rework;
+(minor) FA-precise interlock, MSHR victim-read retry (correctness,
+unchanged).
