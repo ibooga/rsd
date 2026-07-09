@@ -924,9 +924,39 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                             end
                             else if (DCACHE_FA_ROW_NUM > 1 &&
                                      searchReqTag[r] != capturedReqTag[r]) begin
-                                staleCounter[r] <= staleCounter[r] + 1;
-                                if (staleCounter[r] >= STALE_TIMEOUT)
-                                    searchState[r] <= SEARCH_IDLE;
+                                if (r >= DCACHE_LSU_READ_PORT_NUM) begin
+                                    // Store port: restart immediately for the
+                                    // new tag. Stores commit in order, so the
+                                    // mismatched original tag can never be
+                                    // requested again — camping for it (the
+                                    // load-port policy below) wasted ~40
+                                    // store-port cycles per tag alternation
+                                    // (126k replay passes in the steady
+                                    // kernel; see Investigation 7).
+                                    // capturedReqTag is genuine here: this
+                                    // branch requires currentReqValid, i.e. a
+                                    // granted request at TAG stage.
+                                    searchState[r] <= SEARCH_ACTIVE;
+                                    searchRow[r] <= '0;
+                                    searchReqTag[r] <= capturedReqTag[r];
+                                    searchResultHit[r] <= FALSE;
+                                    searchResultValid[r] <= FALSE;
+                                    searchMissWriteDetected[r] <= FALSE;
+                                    lastRowChecked[r] <= FALSE;
+                                    searchHitWay[r] <= '0;
+                                    searchHitRow[r] <= '0;
+                                    staleCounter[r] <= '0;
+                                    searchArrayPort[r] <= capturedArrayPort[r];
+                                end
+                                else begin
+                                    // Load port: stay in DONE so the original
+                                    // load's replay can still be served —
+                                    // restarting here livelocks alternating
+                                    // loads. STALE_TIMEOUT bounds the wait.
+                                    staleCounter[r] <= staleCounter[r] + 1;
+                                    if (staleCounter[r] >= STALE_TIMEOUT)
+                                        searchState[r] <= SEARCH_IDLE;
+                                end
                             end
                             else begin
                                 if (DCACHE_FA_ROW_NUM <= 1 || lastRowChecked[r]) begin

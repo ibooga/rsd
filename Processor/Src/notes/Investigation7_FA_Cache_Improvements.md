@@ -160,3 +160,20 @@ Fix: on DONE + mismatch + granted request, the STORE port should restart
 the search immediately for the new tag (camping is pure waste there).
 Loads keep the camping policy for now (documented livelock history);
 their mismatch cost is 6,792 passes, secondary.
+
+## Store-port mismatch fix — applied and measured (2026-07-09)
+
+On DONE + tag mismatch + granted request, the store port now restarts
+the search immediately for the new tag instead of camping (stores commit
+in order; the mismatched original tag can never be requested again).
+Loads keep the camping policy (documented livelock history).
+
+Measured (FibonacciFA_Steady): FA kernel 247,788 -> 106,101 cycles
+(-57%); store mismatch replays 126,057 -> 2,005; total store replay
+passes 138,194 -> 12,138. test-1 51/51, test-hyb green, corruption-model
+run correct (R10=3). Search-ACTIVE occupancy rose 41.7% -> 80.4% of FA
+cycles: FA time is now dominated by actual searching, making early-exit
++ MRU-first row ordering the top remaining lever. Load-side mismatch
+camping (6,853 passes) is the secondary target — fixing it properly
+means addressing the alternating-load livelock, i.e. the search-table
+rework.
