@@ -659,8 +659,16 @@ module DCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
 
             // If dataArrayDoesReadEvictedWay is valid, instead of a way of dataArrayReadWay, 
             // a way specified by a replacement algorithm is read for eviction.
-            port.dataArrayDoesReadEvictedWay[p] = muxInReg[p].isVictimEviction;
-            port.dataArrayReadWay[p] = repHitWay[p];
+            if (muxInReg[p].isFlushReq) begin
+                // Flush: read the way being flushed (all-ways iteration),
+                // carried in evictWay. repHitWay would select a wrong way.
+                port.dataArrayDoesReadEvictedWay[p] = FALSE;
+                port.dataArrayReadWay[p] = muxInReg[p].evictWay;
+            end
+            else begin
+                port.dataArrayDoesReadEvictedWay[p] = muxInReg[p].isVictimEviction;
+                port.dataArrayReadWay[p] = repHitWay[p];
+            end
             
             port.dataArrayByteWE_In[p] = muxInReg[p].dataByteWE;
             port.dataArrayWE[p] =
@@ -724,6 +732,70 @@ module DCacheArrayPortMultiplexer(DCacheIF.DCacheArrayPortMultiplexer port);
             port.mshrCacheMuxTagOut[r] = muxTagOut[r + DCACHE_LSU_PORT_NUM];
             port.mshrCacheMuxDataOut[r] = muxDataOut[r + DCACHE_LSU_PORT_NUM];
         end
+    end
+
+
+    // =========================================================================
+    // MSHR victim-read collision tracking (synthesized — silicon needs it).
+    // A victim/flush READ's captured tag/data are undefined on an SRAM
+    // macro if another port writes the same index in the same read window.
+    // Since the arbiter defers colliding stores, the remaining writer is
+    // another MSHR (refill/invalidate). Track per MSHR: set on a collision
+    // in either window, reset when the MSHR starts a new read attempt;
+    // the miss handler checks the flag before consuming the capture.
+    logic victimReadCollided[MSHR_NUM];
+
+    always_ff @(posedge port.clk) begin
+        logic isVictimReadAddr, w1, w2;
+        int m;
+        if (port.rst) begin
+            for (int i = 0; i < MSHR_NUM; i++)
+                victimReadCollided[i] <= FALSE;
+        end
+        else begin
+            // W1: tag read addressed at ADDR stage, latched at this edge.
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (port.cacheArrayInGrant[p] &&
+                    port.cacheArrayInSel[p] >= DCACHE_LSU_PORT_NUM) begin
+                    m = int'(port.cacheArrayInSel[p]) - DCACHE_LSU_PORT_NUM;
+                    isVictimReadAddr =
+                        (muxIn[port.cacheArrayInSel[p]].isVictimEviction ||
+                         muxIn[port.cacheArrayInSel[p]].isFlushReq) &&
+                        !muxIn[port.cacheArrayInSel[p]].tagWE;
+                    if (isVictimReadAddr) begin
+                        w1 = FALSE;
+                        for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                            if (q != p && port.tagArrayWE[q] &&
+                                port.tagArrayIndexIn[q] == port.tagArrayIndexIn[p])
+                                w1 = TRUE;
+                        end
+                        victimReadCollided[m] <= w1;
+                    end
+                end
+            end
+            // W2: data read addressed at TAG stage, latched at this edge.
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (portInRegGrantTagStg[p] &&
+                    portInRegTagStg[p] >= DCACHE_LSU_PORT_NUM &&
+                    (muxInReg[p].isVictimEviction || muxInReg[p].isFlushReq) &&
+                    !muxInReg[p].tagWE) begin
+                    m = int'(portInRegTagStg[p]) - DCACHE_LSU_PORT_NUM;
+                    w2 = FALSE;
+                    for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                        if (q != p && port.dataArrayWE[q] &&
+                            port.dataArrayIndexIn[q] == port.dataArrayIndexIn[p])
+                            w2 = TRUE;
+                    end
+                    if (w2)
+                        victimReadCollided[m] <= TRUE;
+                end
+            end
+        end
+    end
+
+    always_comb begin
+        for (int i = 0; i < MSHR_NUM; i++)
+            port.mshrVictimReadCollided[i] = victimReadCollided[i];
     end
 
 endmodule : DCacheArrayPortMultiplexer
@@ -1572,6 +1644,7 @@ module DCacheMissHandler(
                         nextMSHR[i].isUncachable = FALSE;
 
                         nextMSHR[i].flushIndex = '0;
+                        nextMSHR[i].flushWay = '0;
 
                         nextMSHR[i].line = '0;
 
@@ -1600,6 +1673,8 @@ module DCacheMissHandler(
                     port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
                     port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
                     port.mshrCacheMuxIn[i].isFlushReq = TRUE;
+                    // All-ways iteration: read/invalidate this specific way
+                    port.mshrCacheMuxIn[i].evictWay = mshr[i].flushWay;
 
                     nextMSHR[i].phase =
                         port.mshrCacheGrt[i] ?
@@ -1609,12 +1684,21 @@ module DCacheMissHandler(
                 // FLUSH 2.
                 // Receive a tag of the victime line.
                 MSHR_PHASE_FLUSH_VICTIM_RECEIVE_TAG: begin
-                    // Read a victim line.
-                    if (port.mshrCacheMuxTagOut[i].tagValidOut) begin
+                    // A same-index write during the tag-read window makes
+                    // this capture undefined on an SRAM macro — re-issue.
+                    if (port.mshrVictimReadCollided[i]) begin
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_REQEUST;
+                    end
+                    else
+                    // Read the victim line of the current flushWay.
+                    // (tagValidOut is a packed per-way vector: the old code
+                    // reduction-ORed it and truncated tagDataOut to way 0's
+                    // tag — ways 1..N-1 were never written back correctly.)
+                    if (port.mshrCacheMuxTagOut[i].tagValidOut[mshr[i].flushWay]) begin
                         nextMSHR[i].victimAddr =
                             BuildFullAddr(
                                 mshr[i].flushIndex,
-                                port.mshrCacheMuxTagOut[i].tagDataOut
+                                port.mshrCacheMuxTagOut[i].tagDataOut[mshr[i].flushWay]
                             );
                         nextMSHR[i].victimValid = TRUE;
                         nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_RECEIVE_DATA;
@@ -1629,11 +1713,18 @@ module DCacheMissHandler(
                 // FLUSH 3.
                 // Receive data and a dirty bit of the victime line.
                 MSHR_PHASE_FLUSH_VICTIM_RECEIVE_DATA: begin
-                    // Receive cache data.
-                    nextMSHR[i].victimReceived = TRUE;
-                    nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
-                    nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
-                    nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
+                    if (port.mshrVictimReadCollided[i]) begin
+                        // Data-read window collided — discard and re-issue.
+                        nextMSHR[i].victimValid = FALSE;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_REQEUST;
+                    end
+                    else begin
+                        // Receive cache data.
+                        nextMSHR[i].victimReceived = TRUE;
+                        nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
+                        nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
+                    end
                 end
 
                 // FLUSH 3b.
@@ -1648,6 +1739,7 @@ module DCacheMissHandler(
                     port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
                     port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
                     port.mshrCacheMuxIn[i].isFlushReq = TRUE;
+                    port.mshrCacheMuxIn[i].evictWay = mshr[i].flushWay;
 
                     if (port.mshrCacheGrt[i]) begin
                         nextMSHR[i].phase = mshr[i].victimDirty ?
@@ -1696,12 +1788,19 @@ module DCacheMissHandler(
                 // FLUSH 6.
                 // Ckeck if all cache lines have been written back.
                 MSHR_PHASE_FLUSH_CHECK: begin
-                    if (&(mshr[i].flushIndex)) begin
-                        nextMSHR[i].flushIndex = '0;
-                        mshrFlushComplete[i] = TRUE;
+                    // Iterate all ways x all indexes for a complete flush.
+                    if (mshr[i].flushWay == DCACHE_WAY_NUM - 1) begin
+                        nextMSHR[i].flushWay = '0;
+                        if (&(mshr[i].flushIndex)) begin
+                            nextMSHR[i].flushIndex = '0;
+                            mshrFlushComplete[i] = TRUE;
+                        end
+                        else begin
+                            nextMSHR[i].flushIndex = mshr[i].flushIndex + 1;
+                        end
                     end
                     else begin
-                        nextMSHR[i].flushIndex = mshr[i].flushIndex + 1;
+                        nextMSHR[i].flushWay = mshr[i].flushWay + 1;
                     end
 
                     nextMSHR[i].victimValid = FALSE;
@@ -1751,45 +1850,58 @@ module DCacheMissHandler(
                 end
 
                 MSHR_PHASE_VICTIM_RECEIVE_TAG: begin
-                    // Read a victim line and receive tag data.
-                    nextMSHR[i].tagDataOut = port.mshrCacheMuxTagOut[i].tagDataOut;
-                    nextMSHR[i].tagValidOut = port.mshrCacheMuxTagOut[i].tagValidOut;
-                    nextMSHR[i].phase = MSHR_PHASE_VICTIM_RECEIVE_DATA;
+                    if (port.mshrVictimReadCollided[i]) begin
+                        // Tag-read window collided — re-issue the read.
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_REQUEST;
+                    end
+                    else begin
+                        // Read a victim line and receive tag data.
+                        nextMSHR[i].tagDataOut = port.mshrCacheMuxTagOut[i].tagDataOut;
+                        nextMSHR[i].tagValidOut = port.mshrCacheMuxTagOut[i].tagValidOut;
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_RECEIVE_DATA;
+                    end
                 end
 
 
                 MSHR_PHASE_VICTIM_RECEIVE_DATA: begin
-                    
-                    // 置き換え情報
-                    nextMSHR[i].evictWay = port.mshrCacheMuxDataOut[i].replDataOut;
-                    if (mshr[i].tagValidOut[nextMSHR[i].evictWay]) begin
-                        // 追い出し対象の読み出し済みタグと新しいアドレスの
-                        // インデックスからフルアドレスを作る
-                        nextMSHR[i].victimAddr =
-                            BuildFullAddr(
-                                ToIndexPartFromFullAddr(mshr[i].newAddr),
-                                mshr[i].tagDataOut[
-                                    nextMSHR[i].evictWay
-                                ]
-                            );
-                        nextMSHR[i].victimValid = TRUE;
-                    end
-                    else begin
+                    if (port.mshrVictimReadCollided[i]) begin
+                        // Data-read window collided — discard and re-issue.
                         nextMSHR[i].victimValid = FALSE;
-                    end
-
-
-                    // Receive cache data.
-                    // The data array outputs an evicted way determined in the array.
-                    nextMSHR[i].victimReceived = TRUE;
-                    nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
-                    nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
-
-                    if (nextMSHR[i].victimValid && nextMSHR[i].victimDirty) begin
-                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_WRITE_TO_MEM;
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_REQUEST;
                     end
                     else begin
-                        nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_REQUEST;
+                    
+                        // 置き換え情報
+                        nextMSHR[i].evictWay = port.mshrCacheMuxDataOut[i].replDataOut;
+                        if (mshr[i].tagValidOut[nextMSHR[i].evictWay]) begin
+                            // 追い出し対象の読み出し済みタグと新しいアドレスの
+                            // インデックスからフルアドレスを作る
+                            nextMSHR[i].victimAddr =
+                                BuildFullAddr(
+                                    ToIndexPartFromFullAddr(mshr[i].newAddr),
+                                    mshr[i].tagDataOut[
+                                        nextMSHR[i].evictWay
+                                    ]
+                                );
+                            nextMSHR[i].victimValid = TRUE;
+                        end
+                        else begin
+                            nextMSHR[i].victimValid = FALSE;
+                        end
+
+
+                        // Receive cache data.
+                        // The data array outputs an evicted way determined in the array.
+                        nextMSHR[i].victimReceived = TRUE;
+                        nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
+                        nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
+
+                        if (nextMSHR[i].victimValid && nextMSHR[i].victimDirty) begin
+                            nextMSHR[i].phase = MSHR_PHASE_VICTIM_WRITE_TO_MEM;
+                        end
+                        else begin
+                            nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_REQUEST;
+                        end
                     end
                 end
 
