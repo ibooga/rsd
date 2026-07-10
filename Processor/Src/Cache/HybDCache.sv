@@ -139,7 +139,6 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
     // =========================================================================
     // FA global tree-LRU (active in FA mode)
     // =========================================================================
-    FaDCacheGlobalLRU_StatePath globalLRU_State;
     FaDCacheEntryPath globalEvictEntry;
     logic [FADCACHE_TOTAL_ENTRIES-1:0] tagValidBitmap;
     DCacheWayPath faReplResult[DCACHE_ARRAY_PORT_NUM];
@@ -171,36 +170,49 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         end
     end
 
-    // FA global LRU register update
-    always_ff @(posedge port.clk) begin
-        if (port.rst) begin
-            globalLRU_State <= FaGlobalLRU_GetPhantomClampMask();
+    // FA victim selection: FaVictimSelector (B5) — parameterized policy
+    // (tree-PLRU with phantom clamp / randomized) with per-MSHR victim
+    // reservations. Reserved entries are never proposed, so concurrent
+    // misses receive distinct victims.
+    logic faTouchValid[DCACHE_ARRAY_PORT_NUM];
+    FaDCacheEntryPath faTouchEntry[DCACHE_ARRAY_PORT_NUM];
+    logic [$clog2(MSHR_NUM > 1 ? MSHR_NUM : 2)-1:0] faReserveSlot[MSHR_NUM];
+    logic faReserveGrant[MSHR_NUM];
+    FaDCacheEntryPath faReserveEntry[MSHR_NUM];
+
+    always_comb begin
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            faTouchValid[p] = port.activeFA && port.replArrayWE[p];
+            faTouchEntry[p] = FaRowWayToEntry(port.replArrayIndexIn[p],
+                                              port.replArrayDataIn[p]);
         end
-        else if (port.activeFA) begin
-            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                if (port.replArrayWE[p]) begin
-                    automatic FaDCacheGlobalLRU_StatePath we_mask;
-                    automatic FaDCacheGlobalLRU_StatePath new_val;
-                    automatic FaDCacheEntryPath entry;
-                    entry = FaRowWayToEntry(port.replArrayIndexIn[p], port.replArrayDataIn[p]);
-                    we_mask = FaGlobalLRU_CalcWriteEnable(1'b1, entry);
-                    new_val = FaGlobalLRU_CalcUpdatedState(entry);
-                    for (int b = 0; b < FADCACHE_GLOBAL_LRU_BIT_NUM; b++) begin
-                        if (we_mask[b])
-                            globalLRU_State[b] <= new_val[b];
-                    end
-                end
-            end
-            // Re-apply phantom clamp
-            begin
-                automatic FaDCacheGlobalLRU_StatePath phantom_mask;
-                phantom_mask = FaGlobalLRU_GetPhantomClampMask();
-                for (int b = 0; b < FADCACHE_GLOBAL_LRU_BIT_NUM; b++) begin
-                    if (phantom_mask[b])
-                        globalLRU_State[b] <= 1'b1;
-                end
-            end
-        end
+        for (int m = 0; m < MSHR_NUM; m++)
+            faReserveSlot[m] = ($clog2(MSHR_NUM > 1 ? MSHR_NUM : 2))'(m);
+    end
+
+    FaVictimSelector #(
+        .ENTRY_NUM(FADCACHE_TOTAL_ENTRIES),
+        .RESERVATION_NUM(MSHR_NUM),
+        .RESERVE_PORT_NUM(MSHR_NUM),
+        .TOUCH_PORT_NUM(DCACHE_ARRAY_PORT_NUM),
+        .POLICY_RANDOM(0)
+    ) victimSelector (
+        .clk(port.clk),
+        .rst(port.rst),
+        .entryValidBitmap(tagValidBitmap),
+        .touchValid(faTouchValid),
+        .touchEntry(faTouchEntry),
+        .reserveReq(port.faVictimReserve),
+        .reserveSlot(faReserveSlot),
+        .reserveGrant(faReserveGrant),
+        .reserveEntry(faReserveEntry),
+        .releaseReq(port.faVictimRelease),
+        .proposedVictim(globalEvictEntry)
+    );
+
+    always_comb begin
+        for (int m = 0; m < MSHR_NUM; m++)
+            port.faVictimReserveEntry[m] = faReserveEntry[m];
     end
 
     // Tag valid bitmap
@@ -210,8 +222,8 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         end
         else if (port.activeFA) begin
             for (int i = 0; i < MSHR_NUM; i++) begin
-                if (port.initMSHR[i])
-                    tagValidBitmap[globalEvictEntry] <= 1'b1;
+                if (port.faVictimReserve[i])
+                    tagValidBitmap[port.faVictimReserveEntry[i]] <= 1'b1;
             end
             for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
                 for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
@@ -307,13 +319,7 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             saReplResult[p] = (DCACHE_WAY_NUM == 1) ? 0 : TreeLRU_CalcEvictedWay(saReplArrayOutFlat[p]);
         end
 
-        // --- FA global LRU ---
-        if (|(~tagValidBitmap)) begin
-            globalEvictEntry = FaFindFirstInvalidEntry(tagValidBitmap);
-        end
-        else begin
-            globalEvictEntry = FaGlobalLRU_CalcEvictedEntry(globalLRU_State);
-        end
+        // --- FA victim (from FaVictimSelector; kept for compatibility) ---
         port.globalLRU_EvictEntry = globalEvictEntry;
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             faReplResult[p] = FaEntryToWay(globalEvictEntry);
@@ -976,11 +982,13 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                 (r >= DCACHE_LSU_READ_PORT_NUM ||
                  !mshrAddrHit[portOutRegTagStg[r]] ||
                  mshrReadHit[portOutRegTagStg[r]]);
+            // B5: !mshrConflict dropped — victim reservations make
+            // concurrent misses safe (distinct victims per MSHR). Same-
+            // address dedup is still enforced via mshrAddrHit.
             faGenuineMiss[r] =
                 port.activeFA && DCACHE_FA_ROW_NUM > 1 &&
                 stQueryPresent[r] && stQueryDone[r] && !stQueryHit[r] &&
-                !mshrAddrHit[portOutRegTagStg[r]] &&
-                !mshrConflict[portOutRegTagStg[r]];
+                !mshrAddrHit[portOutRegTagStg[r]];
 
             // One-shot results (side-channel): a real serve — hit or
             // genuine miss, for a granted request — frees the entry so a
@@ -1702,6 +1710,13 @@ module HybDCacheMissHandler(
             mshrFlushComplete[i] = FALSE;
             mergedLine[i] = '0;
 
+            // B5 victim reservation: reserve at allocation (cachable FA
+            // misses only), release whenever the MSHR is not in use.
+            port.faVictimReserve[i] = port.activeFA &&
+                port.initMSHR[i] && !flushMSHR_Allocation[i] &&
+                !port.isUncachable[i] && !mshr[i].valid;
+            port.faVictimRelease[i] = !mshr[i].valid && !port.initMSHR[i];
+
             case(mshr[i].phase)
                 default: begin
                     if (port.initMSHR[i] && !flushMSHR_Allocation[i]) begin
@@ -1718,8 +1733,10 @@ module HybDCacheMissHandler(
                         nextMSHR[i].isAllocatedByStore = portIsAllocatedByStore[i];
                         nextMSHR[i].isUncachable = port.isUncachable[i];
                         if (port.activeFA) begin
-                            nextMSHR[i].evictWay = FaEntryToWay(port.globalLRU_EvictEntry);
-                            nextMSHR[i].evictRow = FaEntryToRow(port.globalLRU_EvictEntry);
+                            // B5: capture the RESERVED victim (per-MSHR;
+                            // concurrent misses get distinct entries)
+                            nextMSHR[i].evictWay = FaEntryToWay(port.faVictimReserveEntry[i]);
+                            nextMSHR[i].evictRow = FaEntryToRow(port.faVictimReserveEntry[i]);
                         end
                         else begin
                             nextMSHR[i].evictWay = '0;
@@ -2392,7 +2409,21 @@ module HybDCache(
         end
 
         for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
+            automatic logic dupLine;
             if (!missReq[i] || mshrConflict[i])
+                continue;
+
+            // Same-cycle same-line duplicate suppression: with concurrent
+            // misses allowed (B5), a load and a store to one line can both
+            // reach GENUINE MISS in the same cycle; only one may allocate.
+            dupLine = FALSE;
+            for (int j = 0; j < i; j++) begin
+                if (missReq[j] && !mshrConflict[j] &&
+                    (missAddr[j] >> DCACHE_LINE_BYTE_NUM_BIT_WIDTH) ==
+                    (missAddr[i] >> DCACHE_LINE_BYTE_NUM_BIT_WIDTH))
+                    dupLine = TRUE;
+            end
+            if (dupLine)
                 continue;
 
             for (int m = 0; m < MSHR_NUM; m++) begin

@@ -83,6 +83,13 @@ input
     // --- FA global LRU eviction target ---
 `ifdef RSD_USE_HYB_DCACHE
     FaDCacheEntryPath globalLRU_EvictEntry;
+    // FA victim reservation (B5): the miss handler reserves a victim at
+    // MSHR allocation; the selector never proposes a reserved entry, so
+    // concurrent misses get distinct victims (replaces the GENUINE-MISS
+    // !mshrConflict serialization).
+    logic             faVictimReserve[MSHR_NUM];
+    FaDCacheEntryPath faVictimReserveEntry[MSHR_NUM];
+    logic             faVictimRelease[MSHR_NUM];
 `endif
 
     // --- FA performance counters ---
@@ -164,12 +171,16 @@ input
         dataArrayWE, dataArrayWriteWay, dataArrayReadWay, dataArrayDoesReadEvictedWay,
         replArrayWE, replArrayIndexIn, replArrayDataIn,
         initMSHR,
+`ifdef RSD_USE_HYB_DCACHE
+        faVictimReserve, faVictimRelease,
+`endif
     output
         tagArrayDataOut, tagArrayValidOut,
         dataArrayDataOut, dataArrayDirtyOut,
         replArrayDataOut
 `ifdef RSD_USE_HYB_DCACHE
         , globalLRU_EvictEntry
+        , faVictimReserveEntry
 `endif
     );
 
@@ -238,9 +249,12 @@ input
         storedLineData, storedLineByteWE,
         dcFlushing,
 `ifdef RSD_USE_HYB_DCACHE
-        globalLRU_EvictEntry,
+        globalLRU_EvictEntry, faVictimReserveEntry,
 `endif
     output
+`ifdef RSD_USE_HYB_DCACHE
+        faVictimReserve, faVictimRelease,
+`endif
         mshrCacheReq, mshrCacheMuxIn,
         mshrMemReq, mshrMemMuxIn,
         mshrValid, mshrAddr, mshrPhase, mshrData,
