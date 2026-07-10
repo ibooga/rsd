@@ -2,6 +2,16 @@
 // Licensed under the Apache License, Version 2.0, see LICENSE for details.
 
 
+// The HybDCache modules serve two builds:
+//   RSD_USE_HYB_DCACHE - hybrid SA/FA cache with mcachectl mode switching
+//   RSD_USE_FA_DCACHE  - pure-FA cache: the same modules with FA forced at
+//                        reset and mode switching disabled (thin wrapper)
+// RSD_HYB_DCACHE_COMPILE is defined whenever those modules must compile.
+`ifdef RSD_USE_HYB_DCACHE
+    `define RSD_HYB_DCACHE_COMPILE
+`elsif RSD_USE_FA_DCACHE
+    `define RSD_HYB_DCACHE_COMPILE
+`endif
 
 package CacheSystemTypes;
 
@@ -69,7 +79,10 @@ package CacheSystemTypes;
 `elsif RSD_USE_FA_DCACHE
     localparam DCACHE_TAG_BIT_WIDTH =
         PHY_ADDR_WIDTH - DCACHE_LINE_BYTE_NUM_BIT_WIDTH;
-    localparam DCACHE_SA_TAG_BIT_WIDTH = 0;  // Not used in FA-only mode
+    // The SA controller still compiles in the pure-FA build (it is never
+    // activated); give it a well-formed tag width for the FA geometry.
+    localparam DCACHE_SA_TAG_BIT_WIDTH =
+        PHY_ADDR_WIDTH - DCACHE_INDEX_BIT_WIDTH - DCACHE_LINE_BYTE_NUM_BIT_WIDTH;
 `else
     localparam DCACHE_TAG_BIT_WIDTH =
         PHY_ADDR_WIDTH - DCACHE_INDEX_BIT_WIDTH - DCACHE_LINE_BYTE_NUM_BIT_WIDTH;

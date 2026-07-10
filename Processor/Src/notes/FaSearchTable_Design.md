@@ -240,3 +240,31 @@ so B4's value no longer justifies its blast radius (scheduler + memory
 pipe + 3 interfaces). The searchID/epoch plumbing plan remains in §4
 for a future need. Next: B5 (eviction reservation), B6 (FaDCache
 wrapper).
+
+## Amendment 3 (2026-07-09): B5 + B6 landed — build order complete
+
+B5 (commit 127f7c5): FaVictimSelector wired into HybDCacheArray; per-MSHR
+victim reservations at initMSHR replace the GENUINE-MISS !mshrConflict
+serialization. FAMissStress FA walk 35,658 -> 23,054 cycles (-35%);
+steady kernel unchanged. En route, FAMissStress exposed a B3 allocation
+policy bug (DONE-entry reuse destroyed waiters' results under >4
+in-flight misses) — fixed to allocate-into-free-slots-only with
+ORPHAN_TIMEOUT expiry (commit 6b8a0a6).
+
+B6: FaDCache.sv (~2,900 lines, old leaky FSM) and FaDCacheIF.sv are
+DELETED. The pure-FA build (RSD_USE_FA_DCACHE) now compiles the
+HybDCache modules (RSD_HYB_DCACHE_COMPILE derived macro) with activeFA
+forced at reset and mode switching disabled (HYB_PURE_FA localparam) —
+the wrapper is configuration, not code. mcachectl writes still trigger
+the CacheFlushManager flush; only the SA<->FA swap is inert. Regression
+target: test-fa (FibonacciFA, FibonacciFA_Steady, FAMissStress), and
+FAMissStress joined HYB_TESTS.
+
+B6 acceptance A/B (pure-FA test-1, 8 rows x 8 ways): old FaDCache 24 NG,
+wrapper 21 NG — a strict subset; the 3 fixed tests (CacheFlush, Fence,
+UncachableLoadAndStore) inherit the Phase-A flush fixes the old copy
+never received. All remaining NGs are pre-existing MAX_TEST_CYCLES
+timeouts (serial output correct in every case; caps are sized for SA
+latency). Pure-FA measurements match the HYB build's FA mode:
+FAMissStress walks ~23.1k/23.9k, steady cold kernel 76,424 (HYB-FA:
+76,157) — same modules, same behavior in both builds.

@@ -188,7 +188,8 @@ output
 `ifdef RSD_USE_HYB_DCACHE
         HybDCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF);
 `elsif RSD_USE_FA_DCACHE
-        FaDCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF);
+        // Pure-FA build: the HybDCache modules with FA forced at reset.
+        HybDCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF);
 `else
         DCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF);
 `endif

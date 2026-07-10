@@ -54,10 +54,12 @@ MODULES = \
 	LoadStoreUnit/LoadStoreUnitIF.sv \
 	Cache/CacheSystemIF.sv \
 	Cache/DCacheIF.sv \
-	Cache/FaDCacheIF.sv \
+	Cache/HybDCacheIF.sv \
 	Cache/ICache.sv \
 	Cache/DCache.sv \
-	Cache/FaDCache.sv \
+	Cache/FaSearchTable.sv \
+	Cache/FaVictimSelector.sv \
+	Cache/HybDCache.sv \
 	Cache/MemoryAccessController.sv \
 	Memory/Memory.sv \
 	Memory/MemoryLatencySimulator.sv \

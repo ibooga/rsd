@@ -79,7 +79,7 @@ module TestCacheSystemTop #(
     // Module instantiations
     ICache iCache( npStageIF, ifStageIF, cacheSystemIF );
 `ifdef RSD_USE_FA_DCACHE
-    FaDCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF );
+    HybDCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF );
 `else
     DCache dCache( loadStoreUnitIF, cacheSystemIF, ctrlIF, recoveryManagerIF );
 `endif

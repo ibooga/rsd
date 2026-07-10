@@ -140,6 +140,7 @@ HYB_TESTS = \
 	test-CacheModeToggle \
 	test-FibonacciFA \
 	test-FibonacciFA_Steady \
+	test-FAMissStress \
 
 ifneq (,$(findstring RSD_USE_HYB_DCACHE,$(RSD_SRC_CFG)))
 test-hyb: $(HYB_TESTS)
@@ -149,12 +150,30 @@ test-hyb:
 	@echo "test-hyb skipped: build RSD_SRC_CFG does not define RSD_USE_HYB_DCACHE."
 endif
 
+# Pure-FA build tests (RSD_USE_FA_DCACHE: the HybDCache modules with FA
+# forced at reset). CacheModeToggle is excluded — there is no SA mode to
+# switch from, so its mode-transition checks are vacuous.
+FA_TESTS = \
+	test-FibonacciFA \
+	test-FibonacciFA_Steady \
+	test-FAMissStress \
+
+ifneq (,$(findstring RSD_USE_FA_DCACHE,$(RSD_SRC_CFG)))
+test-fa: $(FA_TESTS)
+	@echo "==== Test Successful (test-fa) ===="
+else
+test-fa:
+	@echo "test-fa skipped: build RSD_SRC_CFG does not define RSD_USE_FA_DCACHE."
+endif
+
 test-CacheModeToggle:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/CacheModeToggle
 test-FibonacciFA:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/FibonacciFA
 test-FibonacciFA_Steady:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/FibonacciFA_Steady
+test-FAMissStress:
+	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/FAMissStress
 
 test-RV32I-ControlTransfer:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/Asm/ControlTransfer

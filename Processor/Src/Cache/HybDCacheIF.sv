@@ -4,8 +4,8 @@
 
 //
 // Hybrid Data Cache Interface
-// Superset of DCacheIF and FaDCacheIF — supports both SA and FA controllers
-// sharing the same physical arrays.
+// Superset of DCacheIF — supports both SA and FA controllers sharing the
+// same physical arrays. Also serves the pure-FA build (RSD_USE_FA_DCACHE).
 //
 
 import BasicTypes::*;
@@ -81,7 +81,7 @@ input
     logic searchPortBusy[DCACHE_ARRAY_PORT_NUM];
 
     // --- FA global LRU eviction target ---
-`ifdef RSD_USE_HYB_DCACHE
+`ifdef RSD_HYB_DCACHE_COMPILE
     FaDCacheEntryPath globalLRU_EvictEntry;
     // FA victim reservation (B5): the miss handler reserves a victim at
     // MSHR allocation; the selector never proposes a reserved entry, so
@@ -171,14 +171,14 @@ input
         dataArrayWE, dataArrayWriteWay, dataArrayReadWay, dataArrayDoesReadEvictedWay,
         replArrayWE, replArrayIndexIn, replArrayDataIn,
         initMSHR,
-`ifdef RSD_USE_HYB_DCACHE
+`ifdef RSD_HYB_DCACHE_COMPILE
         faVictimReserve, faVictimRelease,
 `endif
     output
         tagArrayDataOut, tagArrayValidOut,
         dataArrayDataOut, dataArrayDirtyOut,
         replArrayDataOut
-`ifdef RSD_USE_HYB_DCACHE
+`ifdef RSD_HYB_DCACHE_COMPILE
         , globalLRU_EvictEntry
         , faVictimReserveEntry
 `endif
@@ -248,11 +248,11 @@ input
         mshrCanBeInvalidDirect, isAllocatedByStore, isUncachable,
         storedLineData, storedLineByteWE,
         dcFlushing,
-`ifdef RSD_USE_HYB_DCACHE
+`ifdef RSD_HYB_DCACHE_COMPILE
         globalLRU_EvictEntry, faVictimReserveEntry,
 `endif
     output
-`ifdef RSD_USE_HYB_DCACHE
+`ifdef RSD_HYB_DCACHE_COMPILE
         faVictimReserve, faVictimRelease,
 `endif
         mshrCacheReq, mshrCacheMuxIn,

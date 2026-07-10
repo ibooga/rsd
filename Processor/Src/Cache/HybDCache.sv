@@ -5,12 +5,14 @@
 //
 // Hybrid Data Cache — shared arrays, SA+FA controller mux
 //
-// This entire file is only compiled when RSD_USE_HYB_DCACHE is defined.
-// All FA types (FaDCacheEntryPath, FaDCacheGlobalLRU_StatePath, etc.)
-// are guaranteed to be available under that define.
+// This entire file is compiled for both the hybrid build
+// (RSD_USE_HYB_DCACHE) and the pure-FA build (RSD_USE_FA_DCACHE), which
+// reuses these modules with FA forced at reset and mode switching
+// disabled. All FA types (FaDCacheEntryPath, etc.) are guaranteed to be
+// available under either define.
 //
 
-`ifdef RSD_USE_HYB_DCACHE
+`ifdef RSD_HYB_DCACHE_COMPILE
 
 `include "BasicMacros.sv"
 
@@ -70,6 +72,20 @@ endfunction
 // Line-aligned address (same for both controllers)
 function automatic PhyAddrPath HybToLineAddrFromFullAddr(input PhyAddrPath addr);
     return {addr[PHY_ADDR_WIDTH-1 : DCACHE_LINE_BYTE_NUM_BIT_WIDTH], {DCACHE_LINE_BYTE_NUM_BIT_WIDTH{1'b0}}};
+endfunction
+
+// FA entry <-> (row, way) conversions. An FA entry ID enumerates all
+// WAY_NUM x FA_ROW_NUM cache locations for global victim selection.
+function automatic DCacheIndexPath FaEntryToRow(FaDCacheEntryPath entry);
+    return entry >> DCACHE_WAY_BIT_NUM;
+endfunction
+
+function automatic DCacheWayPath FaEntryToWay(FaDCacheEntryPath entry);
+    return entry[DCACHE_WAY_BIT_NUM-1:0];
+endfunction
+
+function automatic FaDCacheEntryPath FaRowWayToEntry(DCacheIndexPath row, DCacheWayPath way);
+    return (FaDCacheEntryPath'(row) << DCACHE_WAY_BIT_NUM) | FaDCacheEntryPath'(way);
 endfunction
 
 // Merge stored data and fetched line
@@ -2146,6 +2162,15 @@ module HybDCache(
         HYB_SWAP
     } HybSwitchPhase;
 
+    // Pure-FA build (RSD_USE_FA_DCACHE): FA is active from reset and
+    // mcachectl mode changes are ignored (the CSR-triggered flush still
+    // runs; only the SA<->FA swap is disabled).
+`ifdef RSD_USE_HYB_DCACHE
+    localparam logic HYB_PURE_FA = FALSE;
+`else
+    localparam logic HYB_PURE_FA = TRUE;
+`endif
+
     logic activeFA;
     logic pendingFA;
     HybSwitchPhase switchPhase;
@@ -2494,8 +2519,8 @@ module HybDCache(
 
     always_ff @(posedge lsu.clk) begin
         if (lsu.rst) begin
-            activeFA <= FALSE;
-            pendingFA <= FALSE;
+            activeFA <= HYB_PURE_FA;
+            pendingFA <= HYB_PURE_FA;
             switchPhase <= HYB_NORMAL;
             prevFA_Mode <= FALSE;
         end
@@ -2503,7 +2528,7 @@ module HybDCache(
             prevFA_Mode <= cacheSystem.dcacheFA_Mode;
             case (switchPhase)
                 HYB_NORMAL: begin
-                    if (cacheSystem.dcacheFA_Mode != prevFA_Mode) begin
+                    if (!HYB_PURE_FA && cacheSystem.dcacheFA_Mode != prevFA_Mode) begin
                         pendingFA <= cacheSystem.dcacheFA_Mode;
                         switchPhase <= HYB_FLUSH_WAIT;
                     end
@@ -2558,4 +2583,4 @@ module HybDCache(
 
 endmodule : HybDCache
 
-`endif // RSD_USE_HYB_DCACHE
+`endif // RSD_HYB_DCACHE_COMPILE
