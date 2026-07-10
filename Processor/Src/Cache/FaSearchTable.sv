@@ -46,11 +46,12 @@ module FaSearchTable #(
     output logic [EPOCH_WIDTH-1:0] allocEpoch[ALLOC_PORT_NUM],
 
     // --- Scan ports (to tag-array ports, via the cache's arbiter) ---
-    // Up to SCAN_PORT_NUM rows are issued per cycle, each for a DIFFERENT
-    // entry (per-entry scans stay strictly one row per cycle in fixed
-    // order — overlap is between searches, never within one, so the
-    // constant-time property R1 is untouched; overlap is the
-    // side-channel-compatible throughput lever).
+    // Up to SCAN_PORT_NUM rows are issued per cycle. Consecutive rows of
+    // the SAME entry may issue together (rows k, k+1): the per-search work
+    // is still exactly ROW_NUM row-reads in fixed ascending order, so this
+    // is a UNIFORM latency reduction — identical for every search, hit or
+    // miss, at any position — which R1 permits. Remaining ports serve
+    // other SCANNING entries (inter-search overlap).
     // Issue: when scanReq[s] && scanGrant[s], scanRow[s] is presented to a
     // tag-array port this cycle; that row's tags arrive on scan port s in
     // the NEXT cycle. scanCollided[s] arrives with the data.
@@ -173,24 +174,38 @@ module FaSearchTable #(
     logic scanPick[SCAN_PORT_NUM];
     logic [ID_WIDTH-1:0] scanPickID[SCAN_PORT_NUM];
     always_comb begin
-        automatic logic taken[ENTRY_NUM];
+        automatic int issuedRows[ENTRY_NUM];   // rows given out this cycle
         for (int e = 0; e < ENTRY_NUM; e++)
-            taken[e] = 1'b0;
+            issuedRows[e] = 0;
         for (int sp = 0; sp < SCAN_PORT_NUM; sp++) begin
             scanPick[sp] = 1'b0;
             scanPickID[sp] = '0;
+            // Prefer continuing the entry already issued this cycle
+            // (dual-row: rows k and k+1 of one search), then any other
+            // SCANNING entry, round-robin.
             for (int k = 0; k < ENTRY_NUM; k++) begin
                 automatic int e = (int'(scanPtr) + k) % ENTRY_NUM;
-                if (!scanPick[sp] && !taken[e] && valid_[e] && !done_[e] &&
+                if (!scanPick[sp] && issuedRows[e] > 0 &&
+                    valid_[e] && !done_[e] && !restart[e] &&
+                    (curRow_[e] + (ROW_WIDTH+1)'(issuedRows[e])) < ROW_NUM) begin
+                    scanPick[sp] = 1'b1;
+                    scanPickID[sp] = ID_WIDTH'(e);
+                end
+            end
+            for (int k = 0; k < ENTRY_NUM; k++) begin
+                automatic int e = (int'(scanPtr) + k) % ENTRY_NUM;
+                if (!scanPick[sp] && issuedRows[e] == 0 &&
+                    valid_[e] && !done_[e] &&
                     curRow_[e] < ROW_NUM && !restart[e]) begin
                     scanPick[sp] = 1'b1;
                     scanPickID[sp] = ID_WIDTH'(e);
                 end
             end
-            if (scanPick[sp])
-                taken[scanPickID[sp]] = 1'b1;
             scanReq[sp] = scanPick[sp];
-            scanRow[sp] = ROW_WIDTH'(curRow_[scanPickID[sp]]);
+            scanRow[sp] = ROW_WIDTH'(curRow_[scanPickID[sp]] +
+                                     (ROW_WIDTH+1)'(issuedRows[scanPickID[sp]]));
+            if (scanPick[sp])
+                issuedRows[scanPickID[sp]]++;
         end
     end
 
@@ -374,18 +389,40 @@ module FaSearchTable #(
                 end
             end
 
-            // 3) Scan issue bookkeeping
-            for (int sp = 0; sp < SCAN_PORT_NUM; sp++) begin
-                if (scanPick[sp] && scanGrant[sp]) begin
-                    ifValid[sp]  <= 1'b1;
-                    ifID[sp]     <= scanPickID[sp];
-                    ifRow[sp]    <= ROW_WIDTH'(curRow_[scanPickID[sp]]);
-                    ifSerial[sp] <= serial_[scanPickID[sp]];
-                    curRow_[scanPickID[sp]] <= curRow_[scanPickID[sp]] + 1'b1;
-                    scanPtr <= ID_WIDTH'((int'(scanPickID[sp]) + 1) % ENTRY_NUM);
+            // 3) Scan issue bookkeeping. curRow advances by the number of
+            // rows actually granted for the entry this cycle; each in-flight
+            // slot remembers its own row (scanRow already offsets same-entry
+            // dual issues).
+            begin
+                automatic int grantedRows[ENTRY_NUM];
+                for (int e = 0; e < ENTRY_NUM; e++)
+                    grantedRows[e] = 0;
+                for (int sp = 0; sp < SCAN_PORT_NUM; sp++) begin
+                    // A same-entry follow-on row (k+1) is only valid if the
+                    // preceding row's port was also granted — otherwise row
+                    // k would be skipped and the fixed full-walk broken.
+                    automatic logic grantOK;
+                    grantOK = scanPick[sp] && scanGrant[sp];
+                    for (int lo = 0; lo < sp; lo++) begin
+                        if (scanPick[lo] && scanPickID[lo] == scanPickID[sp] &&
+                            !scanGrant[lo])
+                            grantOK = 1'b0;
+                    end
+                    if (grantOK) begin
+                        ifValid[sp]  <= 1'b1;
+                        ifID[sp]     <= scanPickID[sp];
+                        ifRow[sp]    <= scanRow[sp];
+                        ifSerial[sp] <= serial_[scanPickID[sp]];
+                        grantedRows[scanPickID[sp]]++;
+                        scanPtr <= ID_WIDTH'((int'(scanPickID[sp]) + 1) % ENTRY_NUM);
+                    end
+                    else begin
+                        ifValid[sp] <= 1'b0;
+                    end
                 end
-                else begin
-                    ifValid[sp] <= 1'b0;
+                for (int e = 0; e < ENTRY_NUM; e++) begin
+                    if (grantedRows[e] > 0)
+                        curRow_[e] <= curRow_[e] + (ROW_WIDTH+1)'(grantedRows[e]);
                 end
             end
 
