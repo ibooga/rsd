@@ -24,6 +24,7 @@ module FaSearchTable #(
     parameter SNOOP_PORT_NUM  = 2,
     parameter SCAN_PORT_NUM   = 2,
     parameter EPOCH_WIDTH     = 2,
+    parameter ORPHAN_TIMEOUT  = 64,  // cycles a DONE entry may wait unconsumed
     localparam ID_WIDTH  = (ENTRY_NUM <= 1) ? 1 : $clog2(ENTRY_NUM),
     localparam ROW_WIDTH = (ROW_NUM   <= 1) ? 1 : $clog2(ROW_NUM),
     localparam WAY_WIDTH = (WAY_NUM   <= 1) ? 1 : $clog2(WAY_NUM)
@@ -109,6 +110,11 @@ module FaSearchTable #(
     logic [WAY_WIDTH-1:0]   hitWay_ [ENTRY_NUM];
     logic [EPOCH_WIDTH-1:0] epoch_  [ENTRY_NUM];
     logic                   serial_ [ENTRY_NUM];   // squashes stale in-flight reads
+    // DONE-age for orphan expiry. One-shot consumption is the only normal
+    // way an entry dies; an entry whose owner was flushed would leak, so a
+    // DONE entry unconsumed for ORPHAN_TIMEOUT cycles is reclaimed. The
+    // timeout is a fixed constant (content-independent — no side channel).
+    logic [$clog2(ORPHAN_TIMEOUT+1)-1:0] doneAge_[ENTRY_NUM];
 
     // In-flight scan reads (issued last cycle, data arriving now)
     logic                 ifValid [SCAN_PORT_NUM];
@@ -232,20 +238,16 @@ module FaSearchTable #(
             end
         end
 
-        // Victim for a new entry: a free entry first, else a DONE entry
-        // (round-robin), never a SCANNING one.
+        // A new entry may claim only a FREE slot. Reusing DONE entries is
+        // forbidden: their owners are still in the replay loop, and evicting
+        // a waiter's result thrashes collectively when in-flight misses
+        // exceed ENTRY_NUM (measured: 396k re-allocations, total stall).
+        // Slots are freed by one-shot consumption or orphan expiry only.
         newAllocFound = 1'b0;
         newAllocID = '0;
         for (int k = 0; k < ENTRY_NUM; k++) begin
             automatic int e = (int'(allocPtr) + k) % ENTRY_NUM;
             if (!newAllocFound && !valid_[e]) begin
-                newAllocFound = 1'b1;
-                newAllocID = ID_WIDTH'(e);
-            end
-        end
-        for (int k = 0; k < ENTRY_NUM; k++) begin
-            automatic int e = (int'(allocPtr) + k) % ENTRY_NUM;
-            if (!newAllocFound && valid_[e] && done_[e]) begin
                 newAllocFound = 1'b1;
                 newAllocID = ID_WIDTH'(e);
             end
@@ -348,6 +350,7 @@ module FaSearchTable #(
                 hitWay_[e] <= '0;
                 epoch_[e]  <= '0;
                 serial_[e] <= 1'b0;
+                doneAge_[e] <= '0;
             end
             for (int sp = 0; sp < SCAN_PORT_NUM; sp++) begin
                 ifValid[sp]  <= 1'b0;
@@ -423,6 +426,20 @@ module FaSearchTable #(
                 for (int e = 0; e < ENTRY_NUM; e++) begin
                     if (grantedRows[e] > 0)
                         curRow_[e] <= curRow_[e] + (ROW_WIDTH+1)'(grantedRows[e]);
+                end
+            end
+
+            // 3a2) Orphan expiry: DONE entries age; unconsumed ones are
+            // reclaimed after the fixed timeout
+            for (int e = 0; e < ENTRY_NUM; e++) begin
+                if (valid_[e] && done_[e] && !restart[e]) begin
+                    if (doneAge_[e] >= ($clog2(ORPHAN_TIMEOUT+1))'(ORPHAN_TIMEOUT))
+                        valid_[e] <= 1'b0;
+                    else
+                        doneAge_[e] <= doneAge_[e] + 1'b1;
+                end
+                else begin
+                    doneAge_[e] <= '0;
                 end
             end
 

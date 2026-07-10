@@ -322,11 +322,54 @@ module TestFaSearchTable;
             @(posedge clk); waitCnt++;
         end
         Check(waitCnt < 300, "T5: all four scans complete");
-        Alloc(19'h15000, id1, ep1);           // reuses a DONE entry
-        Check(ep1 != epT[int'(id1)] || !entryDone[id1] || entryEpoch[id1] != epT[int'(id1)],
-              "T5: reused entry has a new epoch");
+        // DONE entries are NOT reusable by allocation (their owners still
+        // wait); a consuming serve must free a slot first.
+        @(negedge clk);
+        allocReq[0] = 1; allocTag[0] = 19'h15000;
+        #1;
+        Check(!allocGrant[0], "T5: DONE entries are not reused by allocation");
+        @(negedge clk);
+        allocReq[0] = 0;
+        @(negedge clk);
+        queryTag[0] = 19'h14000; queryConsume[0] = 1;   // free one slot
+        @(negedge clk);
+        queryConsume[0] = 0;
+        Alloc(19'h15000, id1, ep1);           // claims the freed slot
         WaitDone(id1, ep1, cyc);
-        ExpectQuery(19'h15000, 0, 0, 0, "T5 reused entry result");
+        ExpectQuery(19'h15000, 0, 0, 0, "T5 freed-slot entry result");
+
+        // ============================================================
+        $display("--- T7: orphan expiry ---");
+        // ============================================================
+        // Fresh setup: fill the table with orphans (DONE, never consumed)
+        // and measure from their completion that reclamation happens at
+        // the fixed timeout — not sooner, not never.
+        rst = 1; repeat (2) @(negedge clk); rst = 0; @(negedge clk);
+        ClearMem();
+        for (int i = 0; i < ENTRY_NUM; i++)
+            Alloc(19'h16000 + TAG_WIDTH'(i), idT[i], epT[i]);
+        waitCnt = 0;
+        while (!(entryDone[idT[0]] && entryDone[idT[1]] &&
+                 entryDone[idT[2]] && entryDone[idT[3]]) && waitCnt < 300) begin
+            @(posedge clk); waitCnt++;
+        end
+        Check(waitCnt < 300, "T7: orphan set completes scanning");
+        waitCnt = 0;
+        while (waitCnt < 200) begin
+            @(negedge clk);
+            allocReq[0] = 1; allocTag[0] = 19'h17000;
+            #1;
+            if (allocGrant[0]) break;
+            @(negedge clk);
+            allocReq[0] = 0;
+            waitCnt++;
+        end
+        // Each poll iteration is ~2 cycles; ORPHAN_TIMEOUT=64 cycles from
+        // each entry's DONE => the first grant lands near iteration ~25-35.
+        Check(waitCnt >= 15 && waitCnt < 60,
+              "T7: orphaned DONE entries expire after the fixed timeout");
+        @(negedge clk);
+        allocReq[0] = 0;
 
         // ============================================================
         $display("--- T6: one-shot results (recency-channel closure) ---");
