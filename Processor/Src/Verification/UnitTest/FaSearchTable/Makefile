@@ -1,16 +1,24 @@
-# Unit bench for FaSearchTable (Verilator --binary, no license needed)
-# Run: make run
+# Unit benches for FaSearchTable and FaVictimSelector
+# (Verilator --binary, no license needed).  Run: make run
 
 VERILATOR ?= $(if $(RSD_VERILATOR_BIN),$(RSD_VERILATOR_BIN),verilator)
+VFLAGS = --binary --timing -Wno-WIDTH -Wno-UNUSEDSIGNAL -Wno-TIMESCALEMOD --timescale 1ns/1ps
 
-SRC = ../../../Cache/FaSearchTable.sv TestFaSearchTable.sv
+run: run-table run-victim
 
-run: obj_dir/VTestFaSearchTable
+run-table: obj_dir/VTestFaSearchTable
 	obj_dir/VTestFaSearchTable
 
-obj_dir/VTestFaSearchTable: $(SRC)
-	$(VERILATOR) --binary --timing -Wno-WIDTH -Wno-UNUSEDSIGNAL -Wno-TIMESCALEMOD --timescale 1ns/1ps \
-		--top-module TestFaSearchTable $(SRC)
+run-victim: obj_dir_victim/VTestFaVictimSelector
+	obj_dir_victim/VTestFaVictimSelector
+
+obj_dir/VTestFaSearchTable: ../../../Cache/FaSearchTable.sv TestFaSearchTable.sv
+	$(VERILATOR) $(VFLAGS) --top-module TestFaSearchTable \
+		../../../Cache/FaSearchTable.sv TestFaSearchTable.sv
+
+obj_dir_victim/VTestFaVictimSelector: ../../../Cache/FaVictimSelector.sv TestFaVictimSelector.sv
+	$(VERILATOR) $(VFLAGS) --Mdir obj_dir_victim --top-module TestFaVictimSelector \
+		../../../Cache/FaVictimSelector.sv TestFaVictimSelector.sv
 
 clean:
-	rm -rf obj_dir
+	rm -rf obj_dir obj_dir_victim
