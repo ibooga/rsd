@@ -192,6 +192,10 @@ module MemoryExecutionStage(
     DivOpSubInfo divSubInfo[MULDIV_ISSUE_WIDTH];
     always_comb begin
 
+        // See ComplexIntegerExecutionStage: the multiplier's flow-through
+        // pipeline must freeze with the back end; this was undriven.
+        mulDivUnit.stall = ctrl.backEnd.stall;
+
         for (int i = 0; i < MULDIV_ISSUE_WIDTH; i++) begin
             mulDivUnit.dataInA[i] = fuOpA[i].data;
             mulDivUnit.dataInB[i] = fuOpB[i].data;

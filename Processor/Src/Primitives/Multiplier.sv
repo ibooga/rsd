@@ -113,7 +113,9 @@ module PipelinedMultiplier #(
 
 `ifndef RSD_SYNTHESIS
     initial begin
-        for ( int i = 0; i < PIPELINE_DEPTH-1; i++)
+        // The bound was PIPELINE_DEPTH-1: one past the end of pipeReg
+        // (whose size is RESULT_PIPELINE_DEPTH = PIPELINE_DEPTH-2).
+        for ( int i = 0; i < RESULT_PIPELINE_DEPTH; i++)
             pipeReg[i] <= '0;
     end
 `endif

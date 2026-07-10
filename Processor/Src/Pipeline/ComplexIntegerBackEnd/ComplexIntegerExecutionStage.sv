@@ -187,6 +187,13 @@ module ComplexIntegerExecutionStage(
         stall = ctrl.backEnd.stall;
         clear = ctrl.backEnd.clear;
 
+        // The multiplier's flow-through pipeline must freeze with the back
+        // end: this interface signal was previously UNDRIVEN, so the
+        // multiplier ignored stalls (results desynchronize from their ops
+        // when a stall hits mid-flight) and, under randomized initial
+        // state, could power up permanently stalled (all products zero).
+        mulDivUnit.stall = ctrl.backEnd.stall;
+
         for ( int i = 0; i < COMPLEX_ISSUE_WIDTH; i++ ) begin
             iqData[i][0] = pipeReg[i].complexQueueData;
             complexOpInfo[i]  = pipeReg[i].complexQueueData.complexOpInfo;
