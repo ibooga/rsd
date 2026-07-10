@@ -224,3 +224,19 @@ agreed threat model. Decision (user): results are ONE-SHOT. A consuming
 serve (queryConsume) frees the entry; every access pays the full
 constant-time search. Unit test T6 asserts both the closure (entry freed)
 and the property (repeat access latency == first access latency).
+
+## Amendment 2 (2026-07-09): measured build-out results
+
+Clean-variant progression on FibonacciFA_Steady (SA kernel = 44,346):
+one-shot single-issue 306k -> inter-entry dual-issue 296k -> same-entry
+dual-row scan 248k -> store search-hold (Q4 revisited) 76,157 = 1.72x SA
+— better than the leak-carrying FSM's 2.4x, threat model intact.
+
+Q4 revision: stores are HELD at the arbiter (pendingSearchActive, the
+FSM-era mechanism) while their live-tag query shows a scanning entry.
+B4 (ReplayQueue searchID wakeup) is DEFERRED: loads measure ~0.7 replay
+passes each — the polling fallback is near-optimal once ports are free —
+so B4's value no longer justifies its blast radius (scheduler + memory
+pipe + 3 interfaces). The searchID/epoch plumbing plan remains in §4
+for a future need. Next: B5 (eviction reservation), B6 (FaDCache
+wrapper).
