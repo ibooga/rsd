@@ -214,3 +214,13 @@ kernel (4+ cache lines) to demonstrate overlapped-search throughput.
   Q4. Store serve ack path: retry-until-DONE via !ack (proposed) vs
       giving stores a wakeup channel too (more plumbing, less retry
       traffic — measurable after B3).
+
+## Amendment (2026-07-09): one-shot results
+
+B3 integration measured FA == SA parity via table-resident result reuse,
+but that reuse is a bounded recency channel (hit latency reveals whether
+a line is among the ~ENTRY_NUM most recently searched) — excluded by the
+agreed threat model. Decision (user): results are ONE-SHOT. A consuming
+serve (queryConsume) frees the entry; every access pays the full
+constant-time search. Unit test T6 asserts both the closure (entry freed)
+and the property (repeat access latency == first access latency).

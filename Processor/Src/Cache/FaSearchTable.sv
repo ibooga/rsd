@@ -22,6 +22,7 @@ module FaSearchTable #(
     parameter ALLOC_PORT_NUM  = 2,
     parameter QUERY_PORT_NUM  = 2,
     parameter SNOOP_PORT_NUM  = 2,
+    parameter SCAN_PORT_NUM   = 2,
     parameter EPOCH_WIDTH     = 2,
     localparam ID_WIDTH  = (ENTRY_NUM <= 1) ? 1 : $clog2(ENTRY_NUM),
     localparam ROW_WIDTH = (ROW_NUM   <= 1) ? 1 : $clog2(ROW_NUM),
@@ -33,30 +34,40 @@ module FaSearchTable #(
     // --- Allocation / attach ---
     // A request whose tag matches an existing entry attaches to it (dedup).
     // Otherwise a free or reusable (DONE) entry is claimed; if none exists,
-    // no grant is given and the requester must retry. Port 0 has priority;
-    // at most one NEW entry is created per cycle (port 1 can still attach,
-    // including to port 0's same-cycle new entry).
+    // no grant is given and the requester must retry. At most one NEW entry
+    // is created per cycle; port 0 has priority as the creator, but port 1
+    // creates when port 0 does not (otherwise a port-1-only requester —
+    // the store port — could never start a search). Attaches, including to
+    // the same-cycle new entry, are unrestricted.
     input  logic                 allocReq  [ALLOC_PORT_NUM],
     input  logic [TAG_WIDTH-1:0] allocTag  [ALLOC_PORT_NUM],
     output logic                 allocGrant[ALLOC_PORT_NUM],
     output logic [ID_WIDTH-1:0]  allocID   [ALLOC_PORT_NUM],
     output logic [EPOCH_WIDTH-1:0] allocEpoch[ALLOC_PORT_NUM],
 
-    // --- Scan port (to one tag-array port, via the cache's arbiter) ---
-    // Issue: when scanReq && scanGrant, the row address scanRow is presented
-    // to the tag array this cycle; all WAY_NUM tags of that row arrive on
-    // scanTag/scanTagValid in the NEXT cycle. scanCollided (Phase A staging
-    // rules, computed by the mux) arrives with the data and marks the read
-    // untrusted.
-    output logic                 scanReq,
-    output logic [ROW_WIDTH-1:0] scanRow,
-    input  logic                 scanGrant,
-    input  logic [TAG_WIDTH-1:0] scanTag     [WAY_NUM],
-    input  logic                 scanTagValid[WAY_NUM],
-    input  logic                 scanCollided,
+    // --- Scan ports (to tag-array ports, via the cache's arbiter) ---
+    // Up to SCAN_PORT_NUM rows are issued per cycle, each for a DIFFERENT
+    // entry (per-entry scans stay strictly one row per cycle in fixed
+    // order — overlap is between searches, never within one, so the
+    // constant-time property R1 is untouched; overlap is the
+    // side-channel-compatible throughput lever).
+    // Issue: when scanReq[s] && scanGrant[s], scanRow[s] is presented to a
+    // tag-array port this cycle; that row's tags arrive on scan port s in
+    // the NEXT cycle. scanCollided[s] arrives with the data.
+    output logic                 scanReq  [SCAN_PORT_NUM],
+    output logic [ROW_WIDTH-1:0] scanRow  [SCAN_PORT_NUM],
+    input  logic                 scanGrant[SCAN_PORT_NUM],
+    input  logic [TAG_WIDTH-1:0] scanTag     [SCAN_PORT_NUM][WAY_NUM],
+    input  logic                 scanTagValid[SCAN_PORT_NUM][WAY_NUM],
+    input  logic                 scanCollided[SCAN_PORT_NUM],
 
     // --- Query (serve path) ---
+    // One-shot results (side-channel R1): asserting queryConsume with a
+    // matching DONE query frees the entry at the clock edge. Every access
+    // therefore pays the full constant-time search — a table-resident
+    // result must not create a recency-dependent fast path.
     input  logic [TAG_WIDTH-1:0] queryTag    [QUERY_PORT_NUM],
+    input  logic                 queryConsume[QUERY_PORT_NUM],
     output logic                 queryPresent[QUERY_PORT_NUM],
     output logic                 queryDone   [QUERY_PORT_NUM],
     output logic                 queryHit    [QUERY_PORT_NUM],
@@ -98,11 +109,11 @@ module FaSearchTable #(
     logic [EPOCH_WIDTH-1:0] epoch_  [ENTRY_NUM];
     logic                   serial_ [ENTRY_NUM];   // squashes stale in-flight reads
 
-    // In-flight scan read (issued last cycle, data arriving now)
-    logic                 ifValid;
-    logic [ID_WIDTH-1:0]  ifID;
-    logic [ROW_WIDTH-1:0] ifRow;
-    logic                 ifSerial;
+    // In-flight scan reads (issued last cycle, data arriving now)
+    logic                 ifValid [SCAN_PORT_NUM];
+    logic [ID_WIDTH-1:0]  ifID    [SCAN_PORT_NUM];
+    logic [ROW_WIDTH-1:0] ifRow   [SCAN_PORT_NUM];
+    logic                 ifSerial[SCAN_PORT_NUM];
 
     // Round-robin pointers
     logic [ID_WIDTH-1:0] scanPtr;   // among SCANNING entries
@@ -137,13 +148,16 @@ module FaSearchTable #(
         end
     end
 
-    // Collision restart for the in-flight read's entry (R5)
+    // Collision restart for the in-flight reads' entries (R5)
     logic restartByCollision[ENTRY_NUM];
     always_comb begin
         for (int e = 0; e < ENTRY_NUM; e++)
             restartByCollision[e] = 1'b0;
-        if (ifValid && scanCollided && serial_[ifID] == ifSerial && valid_[ifID])
-            restartByCollision[ifID] = 1'b1;
+        for (int sp = 0; sp < SCAN_PORT_NUM; sp++) begin
+            if (ifValid[sp] && scanCollided[sp] &&
+                serial_[ifID[sp]] == ifSerial[sp] && valid_[ifID[sp]])
+                restartByCollision[ifID[sp]] = 1'b1;
+        end
     end
 
     logic restart[ENTRY_NUM];
@@ -156,21 +170,28 @@ module FaSearchTable #(
     // Scan issue (combinational): round-robin over SCANNING entries.
     // The rotation is independent of any search's result (R1).
     // ------------------------------------------------------------------
-    logic scanPick;
-    logic [ID_WIDTH-1:0] scanPickID;
+    logic scanPick[SCAN_PORT_NUM];
+    logic [ID_WIDTH-1:0] scanPickID[SCAN_PORT_NUM];
     always_comb begin
-        scanPick = 1'b0;
-        scanPickID = '0;
-        for (int k = 0; k < ENTRY_NUM; k++) begin
-            automatic int e = (int'(scanPtr) + k) % ENTRY_NUM;
-            if (!scanPick && valid_[e] && !done_[e] &&
-                curRow_[e] < ROW_NUM && !restart[e]) begin
-                scanPick = 1'b1;
-                scanPickID = ID_WIDTH'(e);
+        automatic logic taken[ENTRY_NUM];
+        for (int e = 0; e < ENTRY_NUM; e++)
+            taken[e] = 1'b0;
+        for (int sp = 0; sp < SCAN_PORT_NUM; sp++) begin
+            scanPick[sp] = 1'b0;
+            scanPickID[sp] = '0;
+            for (int k = 0; k < ENTRY_NUM; k++) begin
+                automatic int e = (int'(scanPtr) + k) % ENTRY_NUM;
+                if (!scanPick[sp] && !taken[e] && valid_[e] && !done_[e] &&
+                    curRow_[e] < ROW_NUM && !restart[e]) begin
+                    scanPick[sp] = 1'b1;
+                    scanPickID[sp] = ID_WIDTH'(e);
+                end
             end
+            if (scanPick[sp])
+                taken[scanPickID[sp]] = 1'b1;
+            scanReq[sp] = scanPick[sp];
+            scanRow[sp] = ROW_WIDTH'(curRow_[scanPickID[sp]]);
         end
-        scanReq = scanPick;
-        scanRow = ROW_WIDTH'(curRow_[scanPickID]);
     end
 
     // ------------------------------------------------------------------
@@ -178,7 +199,8 @@ module FaSearchTable #(
     // ------------------------------------------------------------------
     logic                match       [ALLOC_PORT_NUM];
     logic [ID_WIDTH-1:0] matchID     [ALLOC_PORT_NUM];
-    logic                newAlloc;                    // port 0 creates an entry
+    logic                newAlloc;                    // an entry is created
+    logic                newAllocByPort1;             // ... by port 1
     logic [ID_WIDTH-1:0] newAllocID;
     logic                newAllocFound;
 
@@ -214,8 +236,9 @@ module FaSearchTable #(
             end
         end
 
-        // Port 0
+        // Port 0 (priority creator)
         newAlloc = 1'b0;
+        newAllocByPort1 = 1'b0;
         allocGrant[0] = 1'b0;
         allocID[0] = '0;
         if (allocReq[0]) begin
@@ -230,9 +253,7 @@ module FaSearchTable #(
             end
         end
 
-        // Port 1: attach only (to an existing entry or to port 0's
-        // same-cycle new entry); a second new entry is never created in
-        // one cycle — the requester retries.
+        // Port 1: attach freely; create only when port 0 does not
         allocGrant[1] = 1'b0;
         allocID[1] = '0;
         if (ALLOC_PORT_NUM > 1 && allocReq[1]) begin
@@ -243,6 +264,12 @@ module FaSearchTable #(
             else if (newAlloc && allocTag[1] == allocTag[0]) begin
                 allocGrant[1] = 1'b1;
                 allocID[1] = newAllocID;
+            end
+            else if (!newAlloc && newAllocFound) begin
+                allocGrant[1] = 1'b1;
+                allocID[1] = newAllocID;
+                newAlloc = 1'b1;
+                newAllocByPort1 = 1'b1;
             end
         end
 
@@ -307,29 +334,34 @@ module FaSearchTable #(
                 epoch_[e]  <= '0;
                 serial_[e] <= 1'b0;
             end
-            ifValid <= 1'b0;
-            ifID    <= '0;
-            ifRow   <= '0;
-            ifSerial<= 1'b0;
+            for (int sp = 0; sp < SCAN_PORT_NUM; sp++) begin
+                ifValid[sp]  <= 1'b0;
+                ifID[sp]     <= '0;
+                ifRow[sp]    <= '0;
+                ifSerial[sp] <= 1'b0;
+            end
             scanPtr <= '0;
             allocPtr<= '0;
         end
         else begin
             // 1) Apply returning scan data (unless squashed or restarting)
-            if (ifValid && valid_[ifID] && serial_[ifID] == ifSerial &&
-                !restart[ifID] && !scanCollided) begin
-                for (int w = 0; w < WAY_NUM; w++) begin
-                    if (scanTagValid[w] && scanTag[w] == tag_[ifID] &&
-                        !hit_[ifID]) begin
-                        // First (lowest-way) match records the location; the
-                        // scan still continues to the last row (R1).
-                        hit_[ifID]    <= 1'b1;
-                        hitRow_[ifID] <= ifRow;
-                        hitWay_[ifID] <= WAY_WIDTH'(w);
+            for (int sp = 0; sp < SCAN_PORT_NUM; sp++) begin
+                if (ifValid[sp] && valid_[ifID[sp]] &&
+                    serial_[ifID[sp]] == ifSerial[sp] &&
+                    !restart[ifID[sp]] && !scanCollided[sp]) begin
+                    for (int w = 0; w < WAY_NUM; w++) begin
+                        if (scanTagValid[sp][w] && scanTag[sp][w] == tag_[ifID[sp]] &&
+                            !hit_[ifID[sp]]) begin
+                            // First (lowest-way) match records the location;
+                            // the scan still continues to the last row (R1).
+                            hit_[ifID[sp]]    <= 1'b1;
+                            hitRow_[ifID[sp]] <= ifRow[sp];
+                            hitWay_[ifID[sp]] <= WAY_WIDTH'(w);
+                        end
                     end
+                    if ({1'b0, ifRow[sp]} == (ROW_WIDTH+1)'(ROW_NUM - 1))
+                        done_[ifID[sp]] <= 1'b1;
                 end
-                if ({1'b0, ifRow} == (ROW_WIDTH+1)'(ROW_NUM - 1))
-                    done_[ifID] <= 1'b1;
             end
 
             // 2) Restarts (win over data application; constant-time redo)
@@ -343,22 +375,35 @@ module FaSearchTable #(
             end
 
             // 3) Scan issue bookkeeping
-            if (scanPick && scanGrant) begin
-                ifValid  <= 1'b1;
-                ifID     <= scanPickID;
-                ifRow    <= ROW_WIDTH'(curRow_[scanPickID]);
-                ifSerial <= serial_[scanPickID];
-                curRow_[scanPickID] <= curRow_[scanPickID] + 1'b1;
-                scanPtr  <= ID_WIDTH'((int'(scanPickID) + 1) % ENTRY_NUM);
-            end
-            else begin
-                ifValid <= 1'b0;
+            for (int sp = 0; sp < SCAN_PORT_NUM; sp++) begin
+                if (scanPick[sp] && scanGrant[sp]) begin
+                    ifValid[sp]  <= 1'b1;
+                    ifID[sp]     <= scanPickID[sp];
+                    ifRow[sp]    <= ROW_WIDTH'(curRow_[scanPickID[sp]]);
+                    ifSerial[sp] <= serial_[scanPickID[sp]];
+                    curRow_[scanPickID[sp]] <= curRow_[scanPickID[sp]] + 1'b1;
+                    scanPtr <= ID_WIDTH'((int'(scanPickID[sp]) + 1) % ENTRY_NUM);
+                end
+                else begin
+                    ifValid[sp] <= 1'b0;
+                end
             end
 
-            // 4) New allocation (port 0 only; attaches touch nothing)
+            // 3b) One-shot consumption: a consuming serve frees the entry
+            for (int p = 0; p < QUERY_PORT_NUM; p++) begin
+                if (queryConsume[p]) begin
+                    for (int e = 0; e < ENTRY_NUM; e++) begin
+                        if (valid_[e] && done_[e] && !restart[e] &&
+                            tag_[e] == queryTag[p])
+                            valid_[e] <= 1'b0;
+                    end
+                end
+            end
+
+            // 4) New allocation (one creator per cycle; attaches touch nothing)
             if (newAlloc) begin
                 valid_[newAllocID]  <= 1'b1;
-                tag_[newAllocID]    <= allocTag[0];
+                tag_[newAllocID]    <= newAllocByPort1 ? allocTag[1] : allocTag[0];
                 done_[newAllocID]   <= 1'b0;
                 curRow_[newAllocID] <= '0;
                 hit_[newAllocID]    <= 1'b0;

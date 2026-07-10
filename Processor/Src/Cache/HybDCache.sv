@@ -502,6 +502,7 @@ module HybDCacheArbiter(HybDCacheIF.HybDCacheArbiter port);
 
     logic req[DCACHE_MUX_PORT_NUM];
     logic grant[DCACHE_MUX_PORT_NUM];
+    logic anyMshrCacheReq;
 
     DCacheMuxPortIndexPath cacheArrayInSel[DCACHE_ARRAY_PORT_NUM];
     DCacheArrayPortIndex   cacheArrayOutSel[DCACHE_MUX_PORT_NUM];
@@ -552,15 +553,21 @@ module HybDCacheArbiter(HybDCacheIF.HybDCacheArbiter port);
             end
         end
 
+        anyMshrCacheReq = FALSE;
+        for (int m = 0; m < MSHR_NUM; m++)
+            if (port.mshrCacheReq[m])
+                anyMshrCacheReq = TRUE;
+
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
             if (port.dcFlushing) begin
                 req[r] = FALSE;
             end
             else if (port.activeFA &&
                      r >= DCACHE_LSU_READ_PORT_NUM &&
-                     (port.pendingSearchActive[r] ||
-                      (port.mshrCacheReq[0] || port.mshrCacheReq[1]))) begin
-                // FA mode: block store port during search or when MSHR needs port
+                     (port.pendingSearchActive[r] || anyMshrCacheReq)) begin
+                // FA mode: hold the store while the search-table scan is
+                // starving for a port (pendingSearchActive, rare) or while
+                // an MSHR needs a port (prevents MSHR starvation).
                 req[r] = FALSE;
             end
             else begin
@@ -574,9 +581,8 @@ module HybDCacheArbiter(HybDCacheIF.HybDCacheArbiter port);
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             cacheArrayInGrant[p] = FALSE;
             cacheArrayInSel[p] = '0;
-            // FA mode: skip ports locked by search controller
-            if (port.activeFA && port.searchPortBusy[p])
-                continue;
+            // (search-controller port locking retired: the search table
+            // harvests ADDR-stage-idle ports inside the mux instead)
             for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
                 if (req[r]) begin
                     // Same-index interlock: an SRAM macro returns undefined
@@ -701,50 +707,63 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     logic tagMatch[DCACHE_ARRAY_PORT_NUM];
     logic indexMatch[DCACHE_ARRAY_PORT_NUM];
 
-    // --- FA sequential search controller ---
-    typedef enum logic [1:0] {
-        SEARCH_IDLE,
-        SEARCH_ACTIVE,
-        SEARCH_DONE
-    } SearchState;
+    // --- FA search: address-keyed constant-time search table ---
+    // (FaSearchTable.sv; design: notes/FaSearchTable_Design.md)
+    localparam FA_SEARCH_ENTRY_NUM = 4;
+    localparam FA_ROW_W =
+        (DCACHE_FA_ROW_NUM <= 1) ? 1 : $clog2(DCACHE_FA_ROW_NUM);
 
-    SearchState searchState[DCACHE_LSU_PORT_NUM];
-    DCacheIndexPath searchRow[DCACHE_LSU_PORT_NUM];
-    DCacheTagPath searchReqTag[DCACHE_LSU_PORT_NUM];
-    logic searchResultHit[DCACHE_LSU_PORT_NUM];
-    DCacheWayPath searchHitWay[DCACHE_LSU_PORT_NUM];
-    DCacheIndexPath searchHitRow[DCACHE_LSU_PORT_NUM];
-    logic searchResultValid[DCACHE_LSU_PORT_NUM];
-    logic searchMissWriteDetected[DCACHE_LSU_PORT_NUM];
-    logic lastRowChecked[DCACHE_LSU_PORT_NUM];
-    logic [6:0] staleCounter[DCACHE_LSU_PORT_NUM];
+    logic         stAllocReq  [DCACHE_LSU_PORT_NUM];
+    DCacheTagPath stAllocTag  [DCACHE_LSU_PORT_NUM];
+    logic         stAllocGrant[DCACHE_LSU_PORT_NUM];
+    logic [$clog2(FA_SEARCH_ENTRY_NUM)-1:0] stAllocID[DCACHE_LSU_PORT_NUM];
+    logic [1:0]   stAllocEpoch[DCACHE_LSU_PORT_NUM];
 
-    // Per-rule searchResultValid invalidation counters (simulation stats).
-    // R0 ACTIVE-end hit row+way / R1 ACTIVE-end no-hit row-only /
-    // R2 ACTIVE-end missWrite / R3 DONE-first no-hit row-only /
-    // R4 DONE-first hit row+way / R5 DONE-steady hit row+way /
-    // R6 DONE missWrite (re-asserts per cycle while condition holds)
-    DataPath statInvRule[7];
-    int dInvRule[7];
-    localparam STALE_TIMEOUT = 32;
-    logic searchPortBusy[DCACHE_ARRAY_PORT_NUM];
-    DCacheArrayPortIndex searchArrayPort[DCACHE_LSU_PORT_NUM];
+    localparam FA_SCAN_PORT_NUM = 2;
+    logic                stScanReq  [FA_SCAN_PORT_NUM];
+    logic [FA_ROW_W-1:0] stScanRow  [FA_SCAN_PORT_NUM];
+    logic                stScanGrant[FA_SCAN_PORT_NUM];
+    DCacheTagPath        stScanTag     [FA_SCAN_PORT_NUM][DCACHE_WAY_NUM];
+    logic                stScanTagValid[FA_SCAN_PORT_NUM][DCACHE_WAY_NUM];
+    logic                stScanCollided[FA_SCAN_PORT_NUM];
+
+    DCacheTagPath stQueryTag    [DCACHE_LSU_PORT_NUM];
+    logic         stQueryConsume[DCACHE_LSU_PORT_NUM];
+    logic         stQueryPresent[DCACHE_LSU_PORT_NUM];
+    logic         stQueryDone   [DCACHE_LSU_PORT_NUM];
+    logic         stQueryHit    [DCACHE_LSU_PORT_NUM];
+    logic [FA_ROW_W-1:0] stQueryHitRow[DCACHE_LSU_PORT_NUM];
+    DCacheWayPath stQueryHitWay [DCACHE_LSU_PORT_NUM];
+    logic [$clog2(FA_SEARCH_ENTRY_NUM)-1:0] stQueryID[DCACHE_LSU_PORT_NUM];
+
+    logic         stSnoopWE   [DCACHE_ARRAY_PORT_NUM];
+    logic [FA_ROW_W-1:0] stSnoopRow[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath stSnoopWay  [DCACHE_ARRAY_PORT_NUM];
+    DCacheTagPath stSnoopTag  [DCACHE_ARRAY_PORT_NUM];
+    logic         stSnoopValid[DCACHE_ARRAY_PORT_NUM];
+
+    logic       stEntryDone [FA_SEARCH_ENTRY_NUM];
+    logic [1:0] stEntryEpoch[FA_SEARCH_ENTRY_NUM];
+
+    // Scan harvesting: the table reads the tag array on ADDR-stage-idle
+    // array ports (lowest priority; no arbiter/shared-type changes).
+    logic                 scanIssue       [FA_SCAN_PORT_NUM];
+    DCacheArrayPortIndex  scanIssuePort   [FA_SCAN_PORT_NUM];
+    logic                 scanIssueCollide[FA_SCAN_PORT_NUM];
+    logic                 scanIssuedReg   [FA_SCAN_PORT_NUM];
+    DCacheArrayPortIndex  scanPortReg     [FA_SCAN_PORT_NUM];
+    logic                 scanCollideReg  [FA_SCAN_PORT_NUM];
+    logic                 scanAnyReq;
+    logic                 scanAnyIssue;
+    // Starvation guard: if the scan cannot get an idle port for too long,
+    // hold the store for one cycle (stores retry safely).
+    logic [3:0] scanStarveCnt;
+
+    // FA serve decision, shared by muxTagOut and the data/LRU overrides
+    logic faServeHit   [DCACHE_LSU_PORT_NUM];
+    logic faGenuineMiss[DCACHE_LSU_PORT_NUM];
 
     logic currentReqValid[DCACHE_LSU_PORT_NUM];
-    logic currentReqOrPending[DCACHE_LSU_PORT_NUM];
-    logic searchMissWriteDetectedComb[DCACHE_LSU_PORT_NUM];
-    logic searchPortConflict[DCACHE_LSU_PORT_NUM];
-    logic muxMshrNeedsCachePort;
-
-    DCacheTagPath capturedReqTag[DCACHE_LSU_PORT_NUM];
-    DCacheArrayPortIndex capturedArrayPort[DCACHE_LSU_PORT_NUM];
-
-    // FA perf counters
-    DataPath realLoadHitCount, realLoadMissCount;
-    DataPath realStoreHitCount, realStoreMissCount;
-    DataPath uniqueLoadHitCount, uniqueLoadMissCount;
-    DataPath uniqueStoreHitCount, uniqueStoreMissCount;
-    logic prevGrantTagStg[DCACHE_ARRAY_PORT_NUM];
 
     always_ff @(posedge port.clk) begin
         for (int i = 0; i < DCACHE_ARRAY_PORT_NUM; i++) begin
@@ -771,271 +790,32 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             end
         end
 
-        // Per-rule invalidation accumulators (simulation statistics;
-        // pruned in synthesis — no readers there)
-        for (int k = 0; k < 7; k++)
-            dInvRule[k] = 0;
-
-        // FA search FSM (only active when activeFA)
-        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-            if (port.rst || !port.activeFA) begin
-                searchState[r] <= SEARCH_IDLE;
-                searchRow[r] <= '0;
-                searchReqTag[r] <= '0;
-                searchResultHit[r] <= FALSE;
-                searchResultValid[r] <= FALSE;
-                searchMissWriteDetected[r] <= FALSE;
-                lastRowChecked[r] <= FALSE;
-                searchHitWay[r] <= '0;
-                searchHitRow[r] <= '0;
-                staleCounter[r] <= '0;
-                searchArrayPort[r] <= '0;
+        // FA scan bookkeeping: remember which array port carried the scan
+        // issued last cycle (its data returns this cycle), and whether the
+        // read collided with a same-row tag write (R5).
+        if (port.rst) begin
+            for (int sp = 0; sp < FA_SCAN_PORT_NUM; sp++) begin
+                scanIssuedReg[sp]  <= FALSE;
+                scanPortReg[sp]    <= '0;
+                scanCollideReg[sp] <= FALSE;
+            end
+            scanStarveCnt <= '0;
+        end
+        else begin
+            for (int sp = 0; sp < FA_SCAN_PORT_NUM; sp++) begin
+                scanIssuedReg[sp]  <= scanIssue[sp];
+                scanPortReg[sp]    <= scanIssuePort[sp];
+                scanCollideReg[sp] <= scanIssueCollide[sp];
+            end
+            if (port.activeFA && scanAnyReq && !scanAnyIssue) begin
+                if (!(&scanStarveCnt))
+                    scanStarveCnt <= scanStarveCnt + 1'b1;
             end
             else begin
-                case (searchState[r])
-                    SEARCH_IDLE: begin
-                        if (currentReqOrPending[r] && !searchPortConflict[r]
-                            && !(DCACHE_FA_ROW_NUM > 1 && muxMshrNeedsCachePort)) begin
-                            searchState[r] <= SEARCH_ACTIVE;
-                            searchRow[r] <= '0;
-                            searchReqTag[r] <= capturedReqTag[r];
-                            searchResultHit[r] <= FALSE;
-                            searchResultValid[r] <= FALSE;
-                            searchMissWriteDetected[r] <= FALSE;
-                            lastRowChecked[r] <= FALSE;
-                            searchHitWay[r] <= '0;
-                            searchHitRow[r] <= '0;
-                            staleCounter[r] <= '0;
-                            searchArrayPort[r] <= capturedArrayPort[r];
-                        end
-                    end
-                    SEARCH_ACTIVE: begin
-                        if (searchRow[r] > 0) begin
-                            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
-                                if (tagArrayDataOutTmp[w][searchArrayPort[r]] == searchReqTag[r] &&
-                                    tagArrayValidOutTmp[w][searchArrayPort[r]] &&
-                                    !searchResultHit[r]) begin
-                                    searchResultHit[r] <= TRUE;
-                                    searchHitWay[r] <= w[DCACHE_WAY_BIT_NUM-1:0];
-                                    searchHitRow[r] <= searchRow[r] - 1;
-                                end
-                            end
-                        end
-                        if (DCACHE_FA_ROW_NUM > 1) begin
-                            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                                if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
-                                    muxInReg[p].tagDataIn == searchReqTag[r])
-                                    searchMissWriteDetected[r] <= TRUE;
-                            end
-                        end
-                        if (searchRow[r] == DCACHE_FA_ROW_NUM - 1) begin
-                            searchState[r] <= SEARCH_DONE;
-                            searchResultValid[r] <= TRUE;
-                            if (searchResultHit[r]) begin
-                                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
-                                        muxInReg[p].indexIn == searchHitRow[r] &&
-                                        muxInReg[p].evictWay == searchHitWay[r]) begin
-                                        searchResultValid[r] <= FALSE;
-                                        dInvRule[0]++;
-                                    end
-                                end
-                            end
-                            else if (searchRow[r] > 0) begin
-                                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
-                                        muxInReg[p].indexIn == (searchRow[r] - 1)) begin
-                                        searchResultValid[r] <= FALSE;
-                                        dInvRule[1]++;
-                                    end
-                                end
-                            end
-                            if (searchMissWriteDetected[r] && !searchResultHit[r]) begin
-                                searchResultValid[r] <= FALSE;
-                                dInvRule[2]++;
-                            end
-                        end
-                        else begin
-                            searchRow[r] <= searchRow[r] + 1;
-                        end
-                    end
-                    SEARCH_DONE: begin
-                        if (!lastRowChecked[r]) begin
-                            lastRowChecked[r] <= TRUE;
-                            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
-                                if (tagArrayDataOutTmp[w][searchArrayPort[r]] == searchReqTag[r] &&
-                                    tagArrayValidOutTmp[w][searchArrayPort[r]] &&
-                                    !searchResultHit[r]) begin
-                                    searchResultHit[r] <= TRUE;
-                                    searchHitWay[r] <= w[DCACHE_WAY_BIT_NUM-1:0];
-                                    searchHitRow[r] <= DCacheIndexPath'(DCACHE_FA_ROW_NUM - 1);
-                                end
-                            end
-                            if (!searchResultHit[r]) begin
-                                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
-                                        muxInReg[p].indexIn == DCacheIndexPath'(DCACHE_FA_ROW_NUM - 1)) begin
-                                        searchResultValid[r] <= FALSE;
-                                        dInvRule[3]++;
-                                    end
-                                end
-                            end
-                            else begin
-                                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
-                                        muxInReg[p].indexIn == searchHitRow[r] &&
-                                        muxInReg[p].evictWay == searchHitWay[r]) begin
-                                        searchResultValid[r] <= FALSE;
-                                        dInvRule[4]++;
-                                    end
-                                end
-                            end
-                        end
-                        else begin
-                            if (searchResultHit[r]) begin
-                                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
-                                        muxInReg[p].indexIn == searchHitRow[r] &&
-                                        muxInReg[p].evictWay == searchHitWay[r]) begin
-                                        searchResultValid[r] <= FALSE;
-                                        dInvRule[5]++;
-                                    end
-                                end
-                            end
-                        end
-                        if (DCACHE_FA_ROW_NUM > 1) begin
-                            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                                if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
-                                    muxInReg[p].tagDataIn == searchReqTag[r])
-                                    searchMissWriteDetected[r] <= TRUE;
-                            end
-                            if (searchMissWriteDetected[r] && !searchResultHit[r]) begin
-                                searchResultValid[r] <= FALSE;
-                                dInvRule[6]++;
-                            end
-                        end
-
-                        if (currentReqValid[r]) begin
-                            if (searchPortConflict[r]) begin
-                                searchState[r] <= SEARCH_IDLE;
-                            end
-                            else if (DCACHE_FA_ROW_NUM > 1 && muxMshrNeedsCachePort) begin
-                                staleCounter[r] <= '0;
-                            end
-                            else if (DCACHE_FA_ROW_NUM > 1 &&
-                                     searchReqTag[r] != capturedReqTag[r]) begin
-                                if (r >= DCACHE_LSU_READ_PORT_NUM) begin
-                                    // Store port: restart immediately for the
-                                    // new tag. Stores commit in order, so the
-                                    // mismatched original tag can never be
-                                    // requested again — camping for it (the
-                                    // load-port policy below) wasted ~40
-                                    // store-port cycles per tag alternation
-                                    // (126k replay passes in the steady
-                                    // kernel; see Investigation 7).
-                                    // capturedReqTag is genuine here: this
-                                    // branch requires currentReqValid, i.e. a
-                                    // granted request at TAG stage.
-                                    searchState[r] <= SEARCH_ACTIVE;
-                                    searchRow[r] <= '0;
-                                    searchReqTag[r] <= capturedReqTag[r];
-                                    searchResultHit[r] <= FALSE;
-                                    searchResultValid[r] <= FALSE;
-                                    searchMissWriteDetected[r] <= FALSE;
-                                    lastRowChecked[r] <= FALSE;
-                                    searchHitWay[r] <= '0;
-                                    searchHitRow[r] <= '0;
-                                    staleCounter[r] <= '0;
-                                    searchArrayPort[r] <= capturedArrayPort[r];
-                                end
-                                else begin
-                                    // Load port: stay in DONE so the original
-                                    // load's replay can still be served —
-                                    // restarting here livelocks alternating
-                                    // loads. STALE_TIMEOUT bounds the wait.
-                                    staleCounter[r] <= staleCounter[r] + 1;
-                                    if (staleCounter[r] >= STALE_TIMEOUT)
-                                        searchState[r] <= SEARCH_IDLE;
-                                end
-                            end
-                            else begin
-                                if (DCACHE_FA_ROW_NUM <= 1 || lastRowChecked[r]) begin
-                                    searchState[r] <= SEARCH_ACTIVE;
-                                    searchRow[r] <= '0;
-                                    searchReqTag[r] <= capturedReqTag[r];
-                                    searchResultHit[r] <= FALSE;
-                                    searchResultValid[r] <= FALSE;
-                                    searchMissWriteDetected[r] <= FALSE;
-                                    lastRowChecked[r] <= FALSE;
-                                    searchHitWay[r] <= '0;
-                                    searchHitRow[r] <= '0;
-                                    staleCounter[r] <= '0;
-                                    searchArrayPort[r] <= capturedArrayPort[r];
-                                end
-                            end
-                        end
-                        else begin
-                            staleCounter[r] <= staleCounter[r] + 1;
-                            if (staleCounter[r] >= STALE_TIMEOUT)
-                                searchState[r] <= SEARCH_IDLE;
-                        end
-                    end
-                    default: searchState[r] <= SEARCH_IDLE;
-                endcase
+                scanStarveCnt <= '0;
             end
         end
 
-        for (int k = 0; k < 7; k++) begin
-            if (port.rst)
-                statInvRule[k] <= '0;
-            else
-                statInvRule[k] <= statInvRule[k] + dInvRule[k];
-        end
-
-        // FA perf counters (only when activeFA)
-        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-            if (port.rst)
-                prevGrantTagStg[p] <= FALSE;
-            else
-                prevGrantTagStg[p] <= portInRegGrantTagStg[p];
-        end
-        if (port.rst) begin
-            realLoadHitCount <= '0; realLoadMissCount <= '0;
-            realStoreHitCount <= '0; realStoreMissCount <= '0;
-            uniqueLoadHitCount <= '0; uniqueLoadMissCount <= '0;
-            uniqueStoreHitCount <= '0; uniqueStoreMissCount <= '0;
-        end
-        else if (port.activeFA) begin
-            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                if (portInRegGrantTagStg[p] && !prevGrantTagStg[p]) begin
-                    if (portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
-                        if ((searchState[portInRegTagStg[p]] != SEARCH_DONE) || mshrConflict[p]) begin
-                            // replay — don't count
-                        end
-                        else if (portInRegTagStg[p] < DCACHE_LSU_READ_PORT_NUM) begin
-                            if (searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]])
-                                realLoadHitCount <= realLoadHitCount + 1;
-                            else
-                                realLoadMissCount <= realLoadMissCount + 1;
-                            uniqueLoadHitCount <= uniqueLoadHitCount +
-                                ((searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]]) ? 1 : 0);
-                            uniqueLoadMissCount <= uniqueLoadMissCount +
-                                ((searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]]) ? 0 : 1);
-                        end
-                        else if (portInRegTagStg[p] == DCACHE_LSU_WRITE_PORT_BEGIN) begin
-                            if (searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]])
-                                realStoreHitCount <= realStoreHitCount + 1;
-                            else
-                                realStoreMissCount <= realStoreMissCount + 1;
-                            uniqueStoreHitCount <= uniqueStoreHitCount +
-                                ((searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]]) ? 1 : 0);
-                            uniqueStoreMissCount <= uniqueStoreMissCount +
-                                ((searchResultHit[portInRegTagStg[p]] && searchResultValid[portInRegTagStg[p]]) ? 0 : 1);
-                        end
-                    end
-                end
-            end
-        end
     end
 
 
@@ -1050,13 +830,6 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
         for (int r = 0; r < MSHR_NUM; r++)
             portMSHRData[r] = port.mshrData[r];
 
-        // FA: detect MSHR needing cache port
-        muxMshrNeedsCachePort = FALSE;
-        if (port.activeFA) begin
-            for (int m = 0; m < MSHR_NUM; m++)
-                if (port.mshrCacheReq[m]) muxMshrNeedsCachePort = TRUE;
-        end
-
         // --- ADDR stage: tag array inputs ---
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             portIn = port.cacheArrayInSel[p];
@@ -1067,55 +840,64 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             port.tagArrayValidIn[p]  = muxIn[ portIn ].tagValidIn;
         end
 
-        // --- FA search: capture request tag and array port ---
-        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-            capturedReqTag[r] = '0;
-            capturedArrayPort[r] = '0;
+        // --- FA search-table scan: harvest ADDR-stage-idle array ports ---
+        // The scans are the lowest-priority tag-array users: they only read
+        // on ports the arbiter left ungranted this cycle. Up to
+        // FA_SCAN_PORT_NUM scans (for different table entries) issue per
+        // cycle — overlap BETWEEN constant-time searches is the
+        // side-channel-compatible throughput lever (R1: per-search work
+        // never varies).
+        scanAnyReq = FALSE;
+        scanAnyIssue = FALSE;
+        for (int sp = 0; sp < FA_SCAN_PORT_NUM; sp++) begin
+            scanIssue[sp] = FALSE;
+            scanIssuePort[sp] = '0;
+            scanIssueCollide[sp] = FALSE;
+        end
+        port.searchPortBusy = '{default: FALSE};   // port locking retired
+        if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
+            automatic int sp = 0;
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                if (portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
-                    capturedReqTag[r] = muxInReg[p].tagDataIn;
-                    capturedArrayPort[r] = p[DCACHE_ARRAY_PORT_NUM_BIT_WIDTH-1:0];
+                if (sp < FA_SCAN_PORT_NUM && stScanReq[sp] &&
+                    !port.cacheArrayInGrant[p]) begin
+                    scanIssue[sp] = TRUE;
+                    scanIssuePort[sp] = DCacheArrayPortIndex'(p);
+                    port.tagArrayIndexIn[p] = DCacheIndexPath'(stScanRow[sp]);
+                    port.tagArrayWE[p] = FALSE;
+                    scanAnyIssue = TRUE;
+                    sp++;
                 end
             end
-            if (port.activeFA && r >= DCACHE_LSU_READ_PORT_NUM &&
-                port.lsuCacheReq[r] && searchState[r] == SEARCH_IDLE) begin
-                capturedReqTag[r] = muxIn[r].tagDataIn;
-                capturedArrayPort[r] = r[DCACHE_ARRAY_PORT_NUM_BIT_WIDTH-1:0];
-            end
-
-            searchPortConflict[r] = FALSE;
-            if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
-                for (int other = 0; other < DCACHE_LSU_PORT_NUM; other++) begin
-                    if (other != r &&
-                        searchState[other] != SEARCH_IDLE &&
-                        searchArrayPort[other] == capturedArrayPort[r])
-                        searchPortConflict[r] = TRUE;
-                end
-            end
-        end
-
-        // FA search: port locking and tag array override
-        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++)
-            searchPortBusy[p] = FALSE;
-        if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
-            for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-                if (searchState[r] == SEARCH_ACTIVE)
-                    searchPortBusy[searchArrayPort[r]] = TRUE;
-            end
-        end
-        port.searchPortBusy = searchPortBusy;
-
-        if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
-            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                if (searchPortBusy[p]) begin
-                    for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-                        if (searchState[r] == SEARCH_ACTIVE && searchArrayPort[r] == p) begin
-                            port.tagArrayIndexIn[p] = searchRow[r];
-                            port.tagArrayWE[p] = FALSE;
-                        end
+            for (int k = 0; k < FA_SCAN_PORT_NUM; k++)
+                if (stScanReq[k])
+                    scanAnyReq = TRUE;
+            // Same-row tag write on another (granted) port in the issue
+            // cycle makes the read undefined on an SRAM macro (R5): deliver
+            // the collide flag with the data so the table restarts.
+            for (int k = 0; k < FA_SCAN_PORT_NUM; k++) begin
+                if (scanIssue[k]) begin
+                    for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                        if (q != int'(scanIssuePort[k]) &&
+                            port.cacheArrayInGrant[q] && port.tagArrayWE[q] &&
+                            port.tagArrayIndexIn[q] == DCacheIndexPath'(stScanRow[k]))
+                            scanIssueCollide[k] = TRUE;
                     end
                 end
             end
+        end
+        for (int sp = 0; sp < FA_SCAN_PORT_NUM; sp++)
+            stScanGrant[sp] = scanIssue[sp];
+
+        // --- FA search-table snoop: tag writes at their true ADDR stage ---
+        // (the retired FSM snooped one cycle late, at the TAG stage)
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            stSnoopWE[p]    = port.activeFA && DCACHE_FA_ROW_NUM > 1 &&
+                              port.cacheArrayInGrant[p] &&
+                              muxIn[port.cacheArrayInSel[p]].tagWE;
+            stSnoopRow[p]   = FA_ROW_W'(muxIn[port.cacheArrayInSel[p]].indexIn);
+            stSnoopWay[p]   = muxIn[port.cacheArrayInSel[p]].evictWay;
+            stSnoopTag[p]   = muxIn[port.cacheArrayInSel[p]].tagDataIn;
+            stSnoopValid[p] = muxIn[port.cacheArrayInSel[p]].tagValidIn;
         end
 
         // --- TAG stage: hit/miss detection ---
@@ -1167,33 +949,47 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             end
         end
 
-        // FA search state detection
+        // FA request detection + search-table query/alloc wiring
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
             currentReqValid[r] = FALSE;
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                 if (portInRegTagStg[p] == r && portInRegGrantTagStg[p])
                     currentReqValid[r] = TRUE;
             end
-            if (port.activeFA && r >= DCACHE_LSU_READ_PORT_NUM &&
-                port.lsuCacheReq[r] && searchState[r] == SEARCH_IDLE)
-                currentReqOrPending[r] = TRUE;
-            else
-                currentReqOrPending[r] = currentReqValid[r];
 
-            port.pendingSearchActive[r] = port.activeFA &&
-                (searchState[r] != SEARCH_DONE);
-        end
+            // Query by the granted request's tag (TAG stage). Allocation is
+            // idempotent: a present tag attaches, an absent one allocates;
+            // the requester replays/retries either way until DONE.
+            stQueryTag[r] = muxInReg[portOutRegTagStg[r]].tagDataIn;
+            stAllocReq[r] = port.activeFA && DCACHE_FA_ROW_NUM > 1 &&
+                            currentReqValid[r];
+            stAllocTag[r] = stQueryTag[r];
 
-        // Combinational searchMissWriteDetected
-        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-            searchMissWriteDetectedComb[r] = searchMissWriteDetected[r];
-            if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
-                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                    if (portInRegGrantTagStg[p] && muxInReg[p].tagWE &&
-                        muxInReg[p].tagDataIn == searchReqTag[r])
-                        searchMissWriteDetectedComb[r] = TRUE;
-                end
-            end
+            // Serve decision (also drives the data-array and LRU overrides)
+            faServeHit[r] =
+                port.activeFA && DCACHE_FA_ROW_NUM > 1 &&
+                stQueryPresent[r] && stQueryDone[r] && stQueryHit[r] &&
+                (r >= DCACHE_LSU_READ_PORT_NUM ||
+                 !mshrAddrHit[portOutRegTagStg[r]] ||
+                 mshrReadHit[portOutRegTagStg[r]]);
+            faGenuineMiss[r] =
+                port.activeFA && DCACHE_FA_ROW_NUM > 1 &&
+                stQueryPresent[r] && stQueryDone[r] && !stQueryHit[r] &&
+                !mshrAddrHit[portOutRegTagStg[r]] &&
+                !mshrConflict[portOutRegTagStg[r]];
+
+            // One-shot results (side-channel): a real serve — hit or
+            // genuine miss, for a granted request — frees the entry so a
+            // repeat access cannot observe a recency-dependent fast path.
+            stQueryConsume[r] = (faServeHit[r] || faGenuineMiss[r]) &&
+                                currentReqValid[r];
+
+            // Store hold: only while the scan is starving for a port
+            // (rare; stores retry safely, freeing a port for one cycle).
+            port.pendingSearchActive[r] =
+                port.activeFA && DCACHE_FA_ROW_NUM > 1 &&
+                r >= DCACHE_LSU_READ_PORT_NUM &&
+                scanStarveCnt >= 4'd12;
         end
 
         // Tag array outputs with SA/FA selection
@@ -1212,42 +1008,23 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                 muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[ portOutRegTagStg[r] ];
                 muxTagOut[r].mshrReadData = mshrReadData[ portOutRegTagStg[r] ];
             end
-            else if (searchState[r] == SEARCH_DONE) begin
-                if (DCACHE_FA_ROW_NUM > 1) begin
-                    if (searchReqTag[r] == capturedReqTag[r]) begin
-                        if (searchResultHit[r] && searchResultValid[r] &&
-                            (r >= DCACHE_LSU_READ_PORT_NUM ||
-                             !mshrAddrHit[portOutRegTagStg[r]] ||
-                             mshrReadHit[portOutRegTagStg[r]])) begin
-                            muxTagOut[r].tagHit = TRUE;
-                            muxTagOut[r].mshrConflict = FALSE;
-                        end
-                        else if (searchResultHit[r] && searchResultValid[r]) begin
-                            muxTagOut[r].tagHit = FALSE;
-                            muxTagOut[r].mshrConflict = TRUE;
-                        end
-                        else if (!searchResultHit[r] && searchResultValid[r] &&
-                                 !mshrAddrHit[portOutRegTagStg[r]] &&
-                                 !mshrConflict[portOutRegTagStg[r]] &&
-                                 !searchMissWriteDetectedComb[r] &&
-                                 lastRowChecked[r]) begin
-                            muxTagOut[r].tagHit = FALSE;
-                            muxTagOut[r].mshrConflict = FALSE;
-                        end
-                        else begin
-                            muxTagOut[r].tagHit = FALSE;
-                            muxTagOut[r].mshrConflict = TRUE;
-                        end
-                    end
-                    else begin
-                        muxTagOut[r].tagHit = FALSE;
-                        muxTagOut[r].mshrConflict = TRUE;
-                    end
+            else if (DCACHE_FA_ROW_NUM > 1) begin
+                // FA multi-row: serve from the search table.
+                if (faServeHit[r]) begin
+                    muxTagOut[r].tagHit = TRUE;
+                    muxTagOut[r].mshrConflict = FALSE;
+                end
+                else if (faGenuineMiss[r]) begin
+                    // Search complete, line absent, no MSHR involvement:
+                    // allow MSHR allocation.
+                    muxTagOut[r].tagHit = FALSE;
+                    muxTagOut[r].mshrConflict = FALSE;
                 end
                 else begin
-                    // Single-row FA: pass through live result
-                    muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
-                    muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
+                    // Absent (allocating), still scanning, or a hit that
+                    // must wait for its own MSHR: replay/retry.
+                    muxTagOut[r].tagHit = FALSE;
+                    muxTagOut[r].mshrConflict = TRUE;
                 end
                 muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
                 muxTagOut[r].mshrAddrHit = mshrAddrHit[portOutRegTagStg[r]];
@@ -1255,9 +1032,9 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                 muxTagOut[r].mshrReadData = mshrReadData[portOutRegTagStg[r]];
             end
             else begin
-                // FA BLOCK: IDLE or ACTIVE — force replay
-                muxTagOut[r].tagHit = FALSE;
-                muxTagOut[r].mshrConflict = TRUE;
+                // Single-row FA: pass through live result
+                muxTagOut[r].tagHit = repIsHit[portOutRegTagStg[r]];
+                muxTagOut[r].mshrConflict = mshrConflict[portOutRegTagStg[r]];
                 muxTagOut[r].mshrReadHit = mshrReadHit[portOutRegTagStg[r]];
                 muxTagOut[r].mshrAddrHit = mshrAddrHit[portOutRegTagStg[r]];
                 muxTagOut[r].mshrAddrHitMSHRID = mshrAddrHitMSHRID[portOutRegTagStg[r]];
@@ -1326,18 +1103,15 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             end
         end
 
-        // FA multi-row: data array override on search hit
+        // FA multi-row: data array override on a table serve
         if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                 for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-                    if (searchState[r] == SEARCH_DONE && currentReqValid[r] &&
-                        searchResultHit[r] && searchResultValid[r] &&
-                        (searchReqTag[r] == capturedReqTag[r]) &&
-                        (r >= DCACHE_LSU_READ_PORT_NUM || !mshrAddrHit[p] || mshrReadHit[p]) &&
+                    if (faServeHit[r] &&
                         portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
-                        port.dataArrayIndexIn[p] = searchHitRow[r];
-                        port.dataArrayReadWay[p] = searchHitWay[r];
-                        port.dataArrayWriteWay[p] = searchHitWay[r];
+                        port.dataArrayIndexIn[p] = DCacheIndexPath'(stQueryHitRow[r]);
+                        port.dataArrayReadWay[p] = stQueryHitWay[r];
+                        port.dataArrayWriteWay[p] = stQueryHitWay[r];
                         if (muxInReg[p].dataWE_OnTagHit)
                             port.dataArrayWE[p] = TRUE;
                     end
@@ -1385,18 +1159,15 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             end
         end
 
-        // FA multi-row: LRU override on search hit
+        // FA multi-row: LRU override on a table serve
         if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                 for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-                    if (searchState[r] == SEARCH_DONE && currentReqValid[r] &&
-                        searchResultHit[r] && searchResultValid[r] &&
-                        (searchReqTag[r] == capturedReqTag[r]) &&
-                        (r >= DCACHE_LSU_READ_PORT_NUM || !mshrAddrHit[p] || mshrReadHit[p]) &&
+                    if (faServeHit[r] &&
                         portInRegTagStg[p] == r && portInRegGrantTagStg[p]) begin
                         port.replArrayWE[p] = TRUE;
-                        port.replArrayIndexIn[p] = searchHitRow[r];
-                        port.replArrayDataIn[p] = searchHitWay[r];
+                        port.replArrayIndexIn[p] = DCacheIndexPath'(stQueryHitRow[r]);
+                        port.replArrayDataIn[p] = stQueryHitWay[r];
                     end
                 end
             end
@@ -1412,15 +1183,70 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             muxDataOut[r].replDataOut = replArrayDataOutTmp[ portOutRegDataStg[r] ];
         end
 
-        // Export FA perf counters
-        port.realLoadHitCount = realLoadHitCount;
-        port.realLoadMissCount = realLoadMissCount;
-        port.realStoreHitCount = realStoreHitCount;
-        port.realStoreMissCount = realStoreMissCount;
-        port.uniqueLoadHitCount = uniqueLoadHitCount;
-        port.uniqueLoadMissCount = uniqueLoadMissCount;
-        port.uniqueStoreHitCount = uniqueStoreHitCount;
-        port.uniqueStoreMissCount = uniqueStoreMissCount;
+        // Legacy FA counters retired (unreliable at multi-row; superseded
+        // by the serve-time statistics below). Kept as interface signals.
+        port.realLoadHitCount = '0;
+        port.realLoadMissCount = '0;
+        port.realStoreHitCount = '0;
+        port.realStoreMissCount = '0;
+        port.uniqueLoadHitCount = '0;
+        port.uniqueLoadMissCount = '0;
+        port.uniqueStoreHitCount = '0;
+        port.uniqueStoreMissCount = '0;
+    end
+
+    // --- FA search table instance ---
+    // Held in reset while in SA mode (the mode-switch flush invalidates
+    // the arrays; stale search state must not survive into FA mode).
+    FaSearchTable #(
+        .ENTRY_NUM(FA_SEARCH_ENTRY_NUM),
+        .ROW_NUM(DCACHE_FA_ROW_NUM),
+        .WAY_NUM(DCACHE_WAY_NUM),
+        .TAG_WIDTH($bits(DCacheTagPath)),
+        .ALLOC_PORT_NUM(DCACHE_LSU_PORT_NUM),
+        .QUERY_PORT_NUM(DCACHE_LSU_PORT_NUM),
+        .SNOOP_PORT_NUM(DCACHE_ARRAY_PORT_NUM),
+        .SCAN_PORT_NUM(FA_SCAN_PORT_NUM)
+    ) searchTable (
+        .clk(port.clk),
+        .rst(port.rst || !port.activeFA),
+        .allocReq(stAllocReq),
+        .allocTag(stAllocTag),
+        .allocGrant(stAllocGrant),
+        .allocID(stAllocID),
+        .allocEpoch(stAllocEpoch),
+        .scanReq(stScanReq),
+        .scanRow(stScanRow),
+        .scanGrant(stScanGrant),
+        .scanTag(stScanTag),
+        .scanTagValid(stScanTagValid),
+        .scanCollided(stScanCollided),
+        .queryTag(stQueryTag),
+        .queryConsume(stQueryConsume),
+        .queryPresent(stQueryPresent),
+        .queryDone(stQueryDone),
+        .queryHit(stQueryHit),
+        .queryHitRow(stQueryHitRow),
+        .queryHitWay(stQueryHitWay),
+        .queryID(stQueryID),
+        .snoopWE(stSnoopWE),
+        .snoopRow(stSnoopRow),
+        .snoopWay(stSnoopWay),
+        .snoopTag(stSnoopTag),
+        .snoopValid(stSnoopValid),
+        .entryDone(stEntryDone),
+        .entryEpoch(stEntryEpoch)
+    );
+
+    // Scan data return: tags of the harvested ports, one cycle after issue
+    always_comb begin
+        for (int sp = 0; sp < FA_SCAN_PORT_NUM; sp++) begin
+            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                stScanTag[sp][w]      = scanIssuedReg[sp] ? port.tagArrayDataOut[w][scanPortReg[sp]] : '0;
+                stScanTagValid[sp][w] = scanIssuedReg[sp] ? port.tagArrayValidOut[w][scanPortReg[sp]] : 1'b0;
+            end
+            stScanCollided[sp] = scanIssuedReg[sp] && scanCollideReg[sp];
+        end
     end
 
     // Output to each port
@@ -1449,11 +1275,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             // (1) FA load serve: data array read redirected to hit row/way
             serveRead = 1'b0;
             for (int r = 0; r < DCACHE_LSU_READ_PORT_NUM; r++) begin
-                if (port.activeFA && DCACHE_FA_ROW_NUM > 1 &&
-                    searchState[r] == SEARCH_DONE && currentReqValid[r] &&
-                    searchResultHit[r] && searchResultValid[r] &&
-                    (searchReqTag[r] == capturedReqTag[r]) &&
-                    (!mshrAddrHit[p] || mshrReadHit[p]) &&
+                if (faServeHit[r] &&
                     portInRegTagStg[p] == r && portInRegGrantTagStg[p])
                     serveRead = 1'b1;
             end
@@ -1504,17 +1326,12 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             end
         end
 
-        // (3) FA search scan: tag read on the locked port vs tag writes on
-        // the other port (a corrupted compare can cause false hit/miss)
-        for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-            if (port.activeFA && DCACHE_FA_ROW_NUM > 1 && searchState[r] == SEARCH_ACTIVE) begin
-                for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
-                    if (q != searchArrayPort[r] && port.tagArrayWE[q] &&
-                        port.tagArrayIndexIn[q] == port.tagArrayIndexIn[searchArrayPort[r]])
-                        $display("[FA-SEARCH-TAG-COLLISION @%0t] searchLsuPort=%0d row=%0h writerPort=%0d writerMux=%0d",
-                            $time, r, port.tagArrayIndexIn[searchArrayPort[r]], q, portInRegTagStg[q]);
-                end
-            end
+        // (3) FA search-table scan collision: detected at issue by the
+        // harvest logic; the table restarts the affected entry (R5).
+        for (int sp = 0; sp < FA_SCAN_PORT_NUM; sp++) begin
+            if (scanIssue[sp] && scanIssueCollide[sp])
+                $display("[FA-SEARCH-TAG-COLLISION @%0t] row=%0h port=%0d",
+                    $time, stScanRow[sp], scanIssuePort[sp]);
         end
     end
 `endif
@@ -1618,7 +1435,6 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     DataPath statReplayMSHRWait[2];    // DONE hit, waiting on own MSHR data
     DataPath statReplaySA[2];          // SA-mode mshrConflict passthrough
 
-    SearchState searchStatePrev[DCACHE_LSU_PORT_NUM];
 
     always_ff @(posedge port.clk) begin
         int dLoadHit, dStoreHit, dLoadMiss, dStoreMiss;
@@ -1645,8 +1461,6 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                 statReplayMSHRWait[c] <= '0;
                 statReplaySA[c] <= '0;
             end
-            for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++)
-                searchStatePrev[i] <= SEARCH_IDLE;
         end
         else begin
             dLoadHit = 0; dStoreHit = 0; dLoadMiss = 0; dStoreMiss = 0;
@@ -1667,14 +1481,13 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                         else dStoreReplay++;
                         if (!port.activeFA)
                             statReplaySA[cls] <= statReplaySA[cls] + 1;
-                        else if (searchState[r] != SEARCH_DONE)
+                        else if (!stQueryPresent[r] || !stQueryDone[r])
                             statReplayBlock[cls] <= statReplayBlock[cls] + 1;
-                        else if (searchReqTag[r] != capturedReqTag[r])
-                            statReplayMismatch[cls] <= statReplayMismatch[cls] + 1;
-                        else if (searchResultHit[r] && searchResultValid[r])
+                        else if (stQueryHit[r])
                             statReplayMSHRWait[cls] <= statReplayMSHRWait[cls] + 1;
                         else
                             statReplayInvalid[cls] <= statReplayInvalid[cls] + 1;
+                        // mismatch category retired: attach/dedup removed it
                     end
                     else begin
                         if (r < DCACHE_LSU_READ_PORT_NUM) dLoadMiss++;
@@ -1697,14 +1510,13 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                 end
             end
 
-            // Search FSM transitions (observed, not intrusive)
+            // Search-table activity (observed, not intrusive):
+            // started = new entries (granted alloc for an absent tag)
             for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
-                if (searchStatePrev[i] != SEARCH_ACTIVE && searchState[i] == SEARCH_ACTIVE)
+                if (stAllocReq[i] && stAllocGrant[i] && !stQueryPresent[i])
                     dStarted++;
-                if (searchStatePrev[i] == SEARCH_DONE && searchState[i] == SEARCH_IDLE)
-                    dAbandoned++;
-                searchStatePrev[i] <= searchState[i];
             end
+            // "abandoned" retired: no camping states exist any more
 
             statServedLoadHit <= statServedLoadHit + dLoadHit;
             statServedStoreHit <= statServedStoreHit + dStoreHit;
@@ -1719,12 +1531,8 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
 
             if (port.activeFA) begin
                 statCyclesFA <= statCyclesFA + 1;
-                for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++) begin
-                    if (searchState[i] == SEARCH_ACTIVE) begin
-                        statCyclesSearchActive <= statCyclesSearchActive + 1;
-                        break;
-                    end
-                end
+                if (scanAnyReq)
+                    statCyclesSearchActive <= statCyclesSearchActive + 1;
             end
         end
     end
@@ -1761,9 +1569,6 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             $display("Replay causes  store: block %0d, mismatch %0d, invalid %0d, mshrWait %0d",
                 statReplayBlock[1], statReplayMismatch[1],
                 statReplayInvalid[1], statReplayMSHRWait[1]);
-            $display("Invalidation rules R0..R6: %0d %0d %0d %0d %0d %0d %0d",
-                statInvRule[0], statInvRule[1], statInvRule[2], statInvRule[3],
-                statInvRule[4], statInvRule[5], statInvRule[6]);
         end
         $display("SA-mode replay passes: load %0d, store %0d",
             statReplaySA[0], statReplaySA[1]);

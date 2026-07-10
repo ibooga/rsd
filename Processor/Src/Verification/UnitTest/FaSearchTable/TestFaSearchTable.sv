@@ -36,14 +36,16 @@ module TestFaSearchTable;
     logic [ID_W-1:0]      allocID   [2];
     logic [EPOCH_W-1:0]   allocEpoch[2];
 
-    logic                 scanReq;
-    logic [ROW_W-1:0]     scanRow;
-    logic                 scanGrant;
-    logic [TAG_WIDTH-1:0] scanTag     [WAY_NUM];
-    logic                 scanTagValid[WAY_NUM];
-    logic                 scanCollided;
+    localparam SCAN_N = 2;
+    logic                 scanReq  [SCAN_N];
+    logic [ROW_W-1:0]     scanRow  [SCAN_N];
+    logic                 scanGrant[SCAN_N];
+    logic [TAG_WIDTH-1:0] scanTag     [SCAN_N][WAY_NUM];
+    logic                 scanTagValid[SCAN_N][WAY_NUM];
+    logic                 scanCollided[SCAN_N];
 
     logic [TAG_WIDTH-1:0] queryTag    [2];
+    logic                 queryConsume[2];
     logic                 queryPresent[2];
     logic                 queryDone   [2];
     logic                 queryHit    [2];
@@ -71,21 +73,25 @@ module TestFaSearchTable;
     logic [TAG_WIDTH-1:0] mem     [ROW_NUM][WAY_NUM];
     logic                 memValid[ROW_NUM][WAY_NUM];
 
-    logic pendingRead;
-    logic [ROW_W-1:0] pendingRow;
-    logic collideNext;   // assert scanCollided on the next data return
+    logic pendingRead[SCAN_N];
+    logic [ROW_W-1:0] pendingRow[SCAN_N];
+    logic collideNext;   // assert scanCollided[0] on the next data return
 
     always_ff @(posedge clk) begin
-        pendingRead <= scanReq && scanGrant;
-        pendingRow  <= scanRow;
+        for (int sp = 0; sp < SCAN_N; sp++) begin
+            pendingRead[sp] <= scanReq[sp] && scanGrant[sp];
+            pendingRow[sp]  <= scanRow[sp];
+        end
     end
 
     always_comb begin
-        for (int w = 0; w < WAY_NUM; w++) begin
-            scanTag[w]      = pendingRead ? mem[pendingRow][w] : '0;
-            scanTagValid[w] = pendingRead ? memValid[pendingRow][w] : 1'b0;
+        for (int sp = 0; sp < SCAN_N; sp++) begin
+            for (int w = 0; w < WAY_NUM; w++) begin
+                scanTag[sp][w]      = pendingRead[sp] ? mem[pendingRow[sp]][w] : '0;
+                scanTagValid[sp][w] = pendingRead[sp] ? memValid[pendingRow[sp]][w] : 1'b0;
+            end
+            scanCollided[sp] = (sp == 0) && pendingRead[0] && collideNext;
         end
-        scanCollided = pendingRead && collideNext;
     end
 
     // ------------------------------------------------------------------
@@ -111,11 +117,12 @@ module TestFaSearchTable;
     task automatic ClearInputs();
         for (int p = 0; p < 2; p++) begin
             allocReq[p] = 0; allocTag[p] = '0;
-            queryTag[p] = '0;
+            queryTag[p] = '0; queryConsume[p] = 0;
             snoopWE[p] = 0; snoopRow[p] = '0; snoopWay[p] = '0;
             snoopTag[p] = '0; snoopValid[p] = 0;
         end
-        scanGrant = 1;
+        for (int sp = 0; sp < SCAN_N; sp++)
+            scanGrant[sp] = 1;
         collideNext = 0;
     endtask
 
@@ -210,6 +217,19 @@ module TestFaSearchTable;
         @(negedge clk);
         allocReq[0] = 0; allocReq[1] = 0;
 
+        // Port-1-only allocation must CREATE an entry (the store port has
+        // no port-0 companion; a port-1-only requester must not starve)
+        @(negedge clk);
+        allocReq[1] = 1; allocTag[1] = 19'h00D44;
+        #1;
+        Check(allocGrant[1], "T1: port-1-only alloc creates an entry");
+        @(negedge clk);
+        allocReq[1] = 0;
+        @(negedge clk);
+        queryTag[0] = 19'h00D44;
+        #1;
+        Check(queryPresent[0], "T1: port-1-created entry is queryable");
+
         // Drain: let all scans finish
         repeat (40) @(posedge clk);
 
@@ -282,7 +302,8 @@ module TestFaSearchTable;
         // ============================================================
         rst = 1; repeat (2) @(negedge clk); rst = 0; @(negedge clk);
         ClearMem();
-        scanGrant = 0;                        // freeze scans: entries stay SCANNING
+        for (int sp = 0; sp < SCAN_N; sp++)   // freeze scans: entries stay SCANNING
+            scanGrant[sp] = 0;
         for (int i = 0; i < ENTRY_NUM; i++)
             Alloc(19'h14000 + TAG_WIDTH'(i), idT[i], epT[i]);
         @(negedge clk);
@@ -291,7 +312,8 @@ module TestFaSearchTable;
         Check(!allocGrant[0], "T5: allocation refused while all entries scan");
         @(negedge clk);
         allocReq[0] = 0;
-        scanGrant = 1;                        // let everything finish
+        for (int sp = 0; sp < SCAN_N; sp++)   // let everything finish
+            scanGrant[sp] = 1;
         waitCnt = 0;
         while (!(entryDone[idT[0]] && entryDone[idT[1]] &&
                  entryDone[idT[2]] && entryDone[idT[3]]) && waitCnt < 300) begin
@@ -303,6 +325,30 @@ module TestFaSearchTable;
               "T5: reused entry has a new epoch");
         WaitDone(id1, ep1, cyc);
         ExpectQuery(19'h15000, 0, 0, 0, "T5 reused entry result");
+
+        // ============================================================
+        $display("--- T6: one-shot results (recency-channel closure) ---");
+        // ============================================================
+        rst = 1; repeat (2) @(negedge clk); rst = 0; @(negedge clk);
+        ClearMem();
+        mem[3][1] = 19'h17777; memValid[3][1] = 1;
+        Alloc(19'h17777, id0, ep0);
+        WaitDone(id0, ep0, cyc0);
+        // Consuming serve frees the entry
+        @(negedge clk);
+        queryTag[0] = 19'h17777; queryConsume[0] = 1;
+        #1;
+        Check(queryDone[0] && queryHit[0], "T6: consuming serve sees the result");
+        @(negedge clk);
+        queryConsume[0] = 0;
+        #1;
+        Check(!queryPresent[0], "T6: entry freed after a consuming serve");
+        // A repeat access must pay the FULL constant-time search again —
+        // no recency-dependent fast path may exist.
+        Alloc(19'h17777, id1, ep1);
+        WaitDone(id1, ep1, cyc);
+        Check(cyc == cyc0,
+              "T6: repeated access pays the same constant search latency");
 
         // ============================================================
         if (errorCount == 0)
