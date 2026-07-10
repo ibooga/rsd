@@ -60,6 +60,12 @@ input
 
     // --- MSHR<>Array ---
     logic           mshrCacheReq[MSHR_NUM];
+    // Set by the mux when another port wrote the same index during this
+    // MSHR's victim/flush read window (tag read: ADDR->TAG edge; data
+    // read: TAG->DATA edge). An SRAM macro returns undefined read data on
+    // such a collision, so the miss handler must discard the capture and
+    // re-issue the read.
+    logic           mshrVictimReadCollided[MSHR_NUM];
     logic           mshrCacheGrt[MSHR_NUM];
     DCachePortMultiplexerIn mshrCacheMuxIn[MSHR_NUM];
     DCachePortMultiplexerTagOut mshrCacheMuxTagOut[MSHR_NUM];
@@ -191,6 +197,7 @@ input
         dataArrayDirtyOut,
         mshrAddr, mshrValid, mshrPhase, mshrData, mshrCacheReq,
     output
+        mshrVictimReadCollided,
         mshrCacheMuxTagOut, mshrCacheMuxDataOut,
         lsuMuxTagOut, lsuMuxDataOut,
         tagArrayWE, tagArrayWriteWay, tagArrayIndexIn, tagArrayDataIn, tagArrayValidIn,
@@ -224,6 +231,7 @@ input
         clk, rst, activeFA,
         initMSHR, initMSHR_Addr, initMSHR_ActiveListPtr,
         mshrCacheGrt, mshrCacheMuxTagOut, mshrCacheMuxDataOut,
+        mshrVictimReadCollided,
         mshrMemGrt, mshrMemMuxOut,
         memAccessResult, memAccessResponse,
         mshrCanBeInvalidDirect, isAllocatedByStore, isUncachable,

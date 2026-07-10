@@ -1519,6 +1519,72 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     end
 `endif
 
+    // =========================================================================
+    // MSHR victim-read collision tracking (synthesized — silicon needs it).
+    // A victim/flush READ's captured tag/data are undefined on an SRAM
+    // macro if another port writes the same index in the same read window.
+    // Since the arbiter defers colliding stores, the remaining writer is
+    // another MSHR (refill/invalidate). Track per MSHR: set on a collision
+    // in either window, reset when the MSHR starts a new read attempt;
+    // the miss handler checks the flag before consuming the capture.
+    logic victimReadCollided[MSHR_NUM];
+
+    always_ff @(posedge port.clk) begin
+        logic isVictimReadAddr, w1, w2;
+        int m;
+        if (port.rst) begin
+            for (int i = 0; i < MSHR_NUM; i++)
+                victimReadCollided[i] <= FALSE;
+        end
+        else begin
+            // W1: tag read addressed at ADDR stage, latched at this edge.
+            // Writer signals here are ADDR-stage (driven from muxIn).
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (port.cacheArrayInGrant[p] &&
+                    port.cacheArrayInSel[p] >= DCACHE_LSU_PORT_NUM) begin
+                    m = int'(port.cacheArrayInSel[p]) - DCACHE_LSU_PORT_NUM;
+                    isVictimReadAddr =
+                        (muxIn[port.cacheArrayInSel[p]].isVictimEviction ||
+                         muxIn[port.cacheArrayInSel[p]].isFlushReq) &&
+                        !muxIn[port.cacheArrayInSel[p]].tagWE;
+                    if (isVictimReadAddr) begin
+                        w1 = FALSE;
+                        for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                            if (q != p && port.tagArrayWE[q] &&
+                                port.tagArrayIndexIn[q] == port.tagArrayIndexIn[p])
+                                w1 = TRUE;
+                        end
+                        // New read attempt: reset to this window's outcome
+                        victimReadCollided[m] <= w1;
+                    end
+                end
+            end
+            // W2: data read addressed at TAG stage, latched at this edge.
+            // Writer signals here are TAG-stage (driven from muxInReg).
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                if (portInRegGrantTagStg[p] &&
+                    portInRegTagStg[p] >= DCACHE_LSU_PORT_NUM &&
+                    (muxInReg[p].isVictimEviction || muxInReg[p].isFlushReq) &&
+                    !muxInReg[p].tagWE) begin
+                    m = int'(portInRegTagStg[p]) - DCACHE_LSU_PORT_NUM;
+                    w2 = FALSE;
+                    for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
+                        if (q != p && port.dataArrayWE[q] &&
+                            port.dataArrayIndexIn[q] == port.dataArrayIndexIn[p])
+                            w2 = TRUE;
+                    end
+                    if (w2)
+                        victimReadCollided[m] <= TRUE;
+                end
+            end
+        end
+    end
+
+    always_comb begin
+        for (int i = 0; i < MSHR_NUM; i++)
+            port.mshrVictimReadCollided[i] = victimReadCollided[i];
+    end
+
 `ifndef RSD_SYNTHESIS
     // =========================================================================
     // Serve-time statistics (simulation only)
@@ -1890,8 +1956,13 @@ module HybDCacheMissHandler(
                 end
 
                 MSHR_PHASE_FLUSH_VICTIM_RECEIVE_TAG: begin
+                    // A same-index write during the tag-read window makes
+                    // this capture undefined on an SRAM macro — re-issue.
+                    if (port.mshrVictimReadCollided[i]) begin
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_REQEUST;
+                    end
                     // Check specific flushWay (all-ways iteration)
-                    if (port.mshrCacheMuxTagOut[i].tagValidOut[mshr[i].flushWay]) begin
+                    else if (port.mshrCacheMuxTagOut[i].tagValidOut[mshr[i].flushWay]) begin
                         if (port.activeFA)
                             nextMSHR[i].victimAddr =
                                 HybFA_BuildFullAddr(
@@ -1912,10 +1983,17 @@ module HybDCacheMissHandler(
                 end
 
                 MSHR_PHASE_FLUSH_VICTIM_RECEIVE_DATA: begin
-                    nextMSHR[i].victimReceived = TRUE;
-                    nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
-                    nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
-                    nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
+                    if (port.mshrVictimReadCollided[i]) begin
+                        // Data-read window collided — discard and re-issue.
+                        nextMSHR[i].victimValid = FALSE;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_REQEUST;
+                    end
+                    else begin
+                        nextMSHR[i].victimReceived = TRUE;
+                        nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
+                        nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
+                    end
                 end
 
                 MSHR_PHASE_FLUSH_VICTIM_INVALIDATE: begin
@@ -2011,48 +2089,61 @@ module HybDCacheMissHandler(
                 end
 
                 MSHR_PHASE_VICTIM_RECEIVE_TAG: begin
-                    nextMSHR[i].tagDataOut = port.mshrCacheMuxTagOut[i].tagDataOut;
-                    nextMSHR[i].tagValidOut = port.mshrCacheMuxTagOut[i].tagValidOut;
-                    nextMSHR[i].phase = MSHR_PHASE_VICTIM_RECEIVE_DATA;
+                    if (port.mshrVictimReadCollided[i]) begin
+                        // Tag-read window collided — re-issue the read.
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_REQUEST;
+                    end
+                    else begin
+                        nextMSHR[i].tagDataOut = port.mshrCacheMuxTagOut[i].tagDataOut;
+                        nextMSHR[i].tagValidOut = port.mshrCacheMuxTagOut[i].tagValidOut;
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_RECEIVE_DATA;
+                    end
                 end
 
                 MSHR_PHASE_VICTIM_RECEIVE_DATA: begin
-                    if (port.activeFA) begin
-                        // FA: evictWay/evictRow pre-computed from global LRU at allocation
-                        if (mshr[i].tagValidOut[mshr[i].evictWay]) begin
-                            nextMSHR[i].victimAddr =
-                                HybFA_BuildFullAddr(
-                                    mshr[i].evictRow,
-                                    mshr[i].tagDataOut[mshr[i].evictWay]);
-                            nextMSHR[i].victimValid = TRUE;
-                        end
-                        else begin
-                            nextMSHR[i].victimValid = FALSE;
-                        end
+                    if (port.mshrVictimReadCollided[i]) begin
+                        // Data-read window collided — discard and re-issue.
+                        nextMSHR[i].victimValid = FALSE;
+                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_REQUEST;
                     end
                     else begin
-                        // SA: evict way from per-set LRU
-                        nextMSHR[i].evictWay = port.mshrCacheMuxDataOut[i].replDataOut;
-                        if (mshr[i].tagValidOut[nextMSHR[i].evictWay]) begin
-                            nextMSHR[i].victimAddr =
-                                HybSA_BuildFullAddr(
-                                    HybSA_ToIndexPartFromFullAddr(mshr[i].newAddr),
-                                    mshr[i].tagDataOut[nextMSHR[i].evictWay]);
-                            nextMSHR[i].victimValid = TRUE;
+                        if (port.activeFA) begin
+                            // FA: evictWay/evictRow pre-computed from global LRU at allocation
+                            if (mshr[i].tagValidOut[mshr[i].evictWay]) begin
+                                nextMSHR[i].victimAddr =
+                                    HybFA_BuildFullAddr(
+                                        mshr[i].evictRow,
+                                        mshr[i].tagDataOut[mshr[i].evictWay]);
+                                nextMSHR[i].victimValid = TRUE;
+                            end
+                            else begin
+                                nextMSHR[i].victimValid = FALSE;
+                            end
                         end
                         else begin
-                            nextMSHR[i].victimValid = FALSE;
+                            // SA: evict way from per-set LRU
+                            nextMSHR[i].evictWay = port.mshrCacheMuxDataOut[i].replDataOut;
+                            if (mshr[i].tagValidOut[nextMSHR[i].evictWay]) begin
+                                nextMSHR[i].victimAddr =
+                                    HybSA_BuildFullAddr(
+                                        HybSA_ToIndexPartFromFullAddr(mshr[i].newAddr),
+                                        mshr[i].tagDataOut[nextMSHR[i].evictWay]);
+                                nextMSHR[i].victimValid = TRUE;
+                            end
+                            else begin
+                                nextMSHR[i].victimValid = FALSE;
+                            end
                         end
+
+                        nextMSHR[i].victimReceived = TRUE;
+                        nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
+                        nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
+
+                        if (nextMSHR[i].victimValid && nextMSHR[i].victimDirty)
+                            nextMSHR[i].phase = MSHR_PHASE_VICTIM_WRITE_TO_MEM;
+                        else
+                            nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_REQUEST;
                     end
-
-                    nextMSHR[i].victimReceived = TRUE;
-                    nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
-                    nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
-
-                    if (nextMSHR[i].victimValid && nextMSHR[i].victimDirty)
-                        nextMSHR[i].phase = MSHR_PHASE_VICTIM_WRITE_TO_MEM;
-                    else
-                        nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_REQUEST;
                 end
 
                 MSHR_PHASE_VICTIM_WRITE_TO_MEM: begin
