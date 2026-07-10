@@ -1,6 +1,6 @@
 # FaSearchTable — Design Document (Phase B rework)
 
-Date: 2026-07-09. Status: DRAFT for review.
+Date: 2026-07-09. Status: ACCEPTED (decisions in §9).
 Prerequisites: Investigation 7 (+ its measured addenda), the side-channel
 threat-model decisions, and the Phase A correctness fixes (all merged on
 `sram-macro-verification`).
@@ -193,7 +193,15 @@ kernel (4+ cache lines) to demonstrate overlapped-search throughput.
   B6. FaDCache thin wrapper; delete the old FSMs; pure-FA regression
       target.
 
-## 9. Open questions for review
+## 9. Open questions — RESOLVED (2026-07-09, with the user)
+
+  Q1: ENTRY_NUM = 4 (2-bit searchID). Q2: arbitrated scan port, priority
+  below MSHRs. Q3: fixed ascending row order; per-search permutation
+  deferred as a future experiment. Q4: stores retry until DONE; wakeup
+  channel only if post-B3 measurements justify it.
+  Status: DRAFT -> ACCEPTED. Build order B1-B6 is authorized.
+
+## 9a. Original open questions (for the record)
 
   Q1. Table ENTRY_NUM: 4 proposed (2 LSU ports + 2 for overlap). More
       helps multi-line workloads but widens searchID plumbing.
