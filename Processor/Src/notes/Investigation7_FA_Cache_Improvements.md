@@ -195,3 +195,20 @@ Open threat-model questions to settle before the search-table design:
 should hit and miss latency be equalized; should replacement be
 randomized instead of global-LRU; what is the attacker model
 (prime+probe / flush+reload / occupancy)?
+
+## Decisions (2026-07-09, with the user)
+
+- Threat model: position/recency hiding — hit latency independent of hit
+  position and access history (constant full-row search preserved);
+  hit-vs-miss latency difference accepted.
+- Replacement: parameterized victim policy (global tree-LRU vs
+  randomized), built for comparable experiments (hit-rate cost vs
+  eviction-channel leakage).
+- FaDCache.sv: becomes a thin wrapper over the shared FA search
+  component; RSD_USE_FA_DCACHE remains a pure-FA build. The shared
+  component gets dedicated unit tests (isolated thorough testing is a
+  hard requirement).
+- Sequencing: correctness sweep first (MSHR victim-read retry, plain
+  DCache flush fix, IntMulZynq rand-reset bug), then the search-table
+  rework carrying the four requirements (constant-time searches,
+  isolated testability, integrated eviction reservation, shared module).
