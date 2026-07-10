@@ -727,14 +727,18 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     logic                stScanTagValid[FA_SCAN_PORT_NUM][DCACHE_WAY_NUM];
     logic                stScanCollided[FA_SCAN_PORT_NUM];
 
-    DCacheTagPath stQueryTag    [DCACHE_LSU_PORT_NUM];
-    logic         stQueryConsume[DCACHE_LSU_PORT_NUM];
-    logic         stQueryPresent[DCACHE_LSU_PORT_NUM];
-    logic         stQueryDone   [DCACHE_LSU_PORT_NUM];
-    logic         stQueryHit    [DCACHE_LSU_PORT_NUM];
-    logic [FA_ROW_W-1:0] stQueryHitRow[DCACHE_LSU_PORT_NUM];
-    DCacheWayPath stQueryHitWay [DCACHE_LSU_PORT_NUM];
-    logic [$clog2(FA_SEARCH_ENTRY_NUM)-1:0] stQueryID[DCACHE_LSU_PORT_NUM];
+    // Query ports: one per LSU port (granted TAG-stage requests) plus one
+    // for the LIVE store request tag (ADDR stage) driving the arbiter hold.
+    localparam FA_QUERY_PORT_NUM = DCACHE_LSU_PORT_NUM + 1;
+    localparam FA_LIVE_STORE_QUERY = DCACHE_LSU_PORT_NUM;
+    DCacheTagPath stQueryTag    [FA_QUERY_PORT_NUM];
+    logic         stQueryConsume[FA_QUERY_PORT_NUM];
+    logic         stQueryPresent[FA_QUERY_PORT_NUM];
+    logic         stQueryDone   [FA_QUERY_PORT_NUM];
+    logic         stQueryHit    [FA_QUERY_PORT_NUM];
+    logic [FA_ROW_W-1:0] stQueryHitRow[FA_QUERY_PORT_NUM];
+    DCacheWayPath stQueryHitWay [FA_QUERY_PORT_NUM];
+    logic [$clog2(FA_SEARCH_ENTRY_NUM)-1:0] stQueryID[FA_QUERY_PORT_NUM];
 
     logic         stSnoopWE   [DCACHE_ARRAY_PORT_NUM];
     logic [FA_ROW_W-1:0] stSnoopRow[DCACHE_ARRAY_PORT_NUM];
@@ -984,13 +988,25 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             stQueryConsume[r] = (faServeHit[r] || faGenuineMiss[r]) &&
                                 currentReqValid[r];
 
-            // Store hold: only while the scan is starving for a port
-            // (rare; stores retry safely, freeing a port for one cycle).
+            // Store hold at the arbiter (the FSM-era pendingSearchActive
+            // mechanism, so flush/busy semantics are unchanged):
+            //  - while the store's own search is scanning (measured: saves
+            //    ~3 wasted granted passes per store AND frees the port the
+            //    dual-row scan wants), and
+            //  - while the scan is starving for a port (rare).
             port.pendingSearchActive[r] =
                 port.activeFA && DCACHE_FA_ROW_NUM > 1 &&
                 r >= DCACHE_LSU_READ_PORT_NUM &&
-                scanStarveCnt >= 4'd12;
+                (scanStarveCnt >= 4'd12 ||
+                 (port.lsuCacheReq[r] &&
+                  stQueryPresent[FA_LIVE_STORE_QUERY] &&
+                  !stQueryDone[FA_LIVE_STORE_QUERY]));
         end
+
+        // Live store-request query (ADDR stage): drives the hold above
+        stQueryTag[FA_LIVE_STORE_QUERY] =
+            muxIn[DCACHE_LSU_WRITE_PORT_BEGIN].tagDataIn;
+        stQueryConsume[FA_LIVE_STORE_QUERY] = FALSE;
 
         // Tag array outputs with SA/FA selection
         for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
@@ -1204,9 +1220,9 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
         .WAY_NUM(DCACHE_WAY_NUM),
         .TAG_WIDTH($bits(DCacheTagPath)),
         .ALLOC_PORT_NUM(DCACHE_LSU_PORT_NUM),
-        .QUERY_PORT_NUM(DCACHE_LSU_PORT_NUM),
         .SNOOP_PORT_NUM(DCACHE_ARRAY_PORT_NUM),
-        .SCAN_PORT_NUM(FA_SCAN_PORT_NUM)
+        .SCAN_PORT_NUM(FA_SCAN_PORT_NUM),
+        .QUERY_PORT_NUM(FA_QUERY_PORT_NUM)
     ) searchTable (
         .clk(port.clk),
         .rst(port.rst || !port.activeFA),
