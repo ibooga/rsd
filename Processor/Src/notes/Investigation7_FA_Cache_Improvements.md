@@ -177,3 +177,21 @@ cycles: FA time is now dominated by actual searching, making early-exit
 camping (6,853 passes) is the secondary target — fixing it properly
 means addressing the alternating-load livelock, i.e. the search-table
 rework.
+
+## Design constraint added (2026-07-09): side-channel resistance
+
+The FA design's motivation is side-channel resistance. This REJECTS
+Priority 3 (early-exit + MRU-first): both make hit latency a function of
+hit position / recency — a timing oracle for cache contents. The fixed
+full-row walk is the security property, not overhead.
+
+Side-channel-compatible performance levers, replacing P3:
+- Overlapping constant-time searches (the search-table rework, P6 —
+  now the primary performance path as well as the structural fix).
+- Uniform fixed-latency reduction (N rows/cycle via tag banking) —
+  cost question, later.
+
+Open threat-model questions to settle before the search-table design:
+should hit and miss latency be equalized; should replacement be
+randomized instead of global-LRU; what is the attacker model
+(prime+probe / flush+reload / occupancy)?
