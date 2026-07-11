@@ -1436,6 +1436,10 @@ module DCache(
         // cacheFlushManagemer -> DCache
         port.dcFlushReq = cacheSystem.dcFlushReq;
         port.flushComplete = cacheSystem.flushComplete;
+
+        // SA-only build: no mode to switch; an mcachectl write still
+        // triggers the (vacuous) flush, matching historical behavior.
+        cacheSystem.dcacheModeMismatch = cacheSystem.dcacheFA_ModeChanged;
     end
 
 endmodule : DCache

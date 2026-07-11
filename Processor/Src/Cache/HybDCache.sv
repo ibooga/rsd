@@ -132,13 +132,42 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
     logic           dataArrayDirtyOut[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
 
     // =========================================================================
-    // Tag array signals
+    // Tag array signals — two-region storage
+    // (notes/HybDCache_TwoRegion_Design.md §3/§4.1)
+    //
+    // Region W: rows 0..FA_ROW_NUM-1, full FA-width words, FF module.
+    // Region N: rows FA_ROW_NUM.., narrow SA-width words, SRAM macro
+    // (the plain DCache's 64x14 shape). The logical view below stays
+    // uniform: tagArrayIn/Out are full-width; region N zero-extends.
     // =========================================================================
+    localparam HYB_TAG_HAS_REGION_N = (DCACHE_INDEX_NUM > DCACHE_FA_ROW_NUM);
+    localparam HYB_FA_ROW_W =
+        (DCACHE_FA_ROW_NUM <= 1) ? 1 : $clog2(DCACHE_FA_ROW_NUM);
+    localparam HYB_NARROW_TAG_BITS = DCACHE_SA_TAG_BIT_WIDTH + 1;
+
     logic tagArrayWE[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
     DCacheIndexPath tagArrayIndex[DCACHE_ARRAY_PORT_NUM];
     DCacheTagValidPath tagArrayIn[DCACHE_ARRAY_PORT_NUM];
     DCacheTagValidPath tagArrayOut[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
-    logic [$bits(DCacheTagValidPath)-1:0] tagArrayOutTmp[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+
+    // Region routing
+    logic tagIndexIsRegionW[DCACHE_ARRAY_PORT_NUM];
+    logic tagWasRegionW[DCACHE_ARRAY_PORT_NUM];   // read-stage select (per port)
+
+    // Region W (FF module) port signals
+    logic [HYB_FA_ROW_W-1:0]          tagWRow[DCACHE_ARRAY_PORT_NUM];
+    logic                             tagWWE[DCACHE_ARRAY_PORT_NUM];
+    DCacheWayPath                     tagWWay[DCACHE_ARRAY_PORT_NUM];
+    logic [DCACHE_TAG_BIT_WIDTH-1:0]  tagWWriteTag[DCACHE_ARRAY_PORT_NUM];
+    logic                             tagWWriteValid[DCACHE_ARRAY_PORT_NUM];
+    logic [DCACHE_TAG_BIT_WIDTH-1:0]  tagWReadTag[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+    logic                             tagWReadValid[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+    logic [FADCACHE_TOTAL_ENTRIES-1:0] tagWValidBits;
+
+    // Region N (narrow SRAM) per-way signals: word = {valid, saTag}
+    logic tagNWE[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+    logic [HYB_NARROW_TAG_BITS-1:0] tagNIn[DCACHE_ARRAY_PORT_NUM];
+    logic [HYB_NARROW_TAG_BITS-1:0] tagNOut[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
 
     // =========================================================================
     // SA per-set tree-LRU (active in SA mode)
@@ -178,10 +207,14 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             if (port.rst) begin
                 dataArrayReadWayReg[p] <= '0;
                 dataArrayDoesReadEvictedWayReg[p] <= '0;
+                tagWasRegionW[p] <= TRUE;
             end
             else begin
                 dataArrayReadWayReg[p] <= port.dataArrayReadWay[p];
                 dataArrayDoesReadEvictedWayReg[p] <= port.dataArrayDoesReadEvictedWay[p];
+                // Tag reads are registered inside the region storage;
+                // this selects which region's output serves next cycle.
+                tagWasRegionW[p] <= tagIndexIsRegionW[p];
             end
         end
     end
@@ -198,7 +231,17 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
 
     always_comb begin
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-            faTouchValid[p] = port.activeFA && port.replArrayWE[p];
+            // Touches are gated to region-W rows: FaRowWayToEntry wraps
+            // higher rows into the FA entry space, so an ungated tag
+            // write at row >= FA_ROW_NUM (flush walk; Phase-2 probes)
+            // would touch an aliased live entry's PLRU state
+            // (design doc §4.2.3).
+            // (32-bit compare: at pure-FA geometry the index type is too
+            // narrow to hold FA_ROW_NUM and a cast would wrap to 0)
+            /* verilator lint_off UNSIGNED */
+            faTouchValid[p] = port.activeFA && port.replArrayWE[p] &&
+                (32'(port.replArrayIndexIn[p]) < DCACHE_FA_ROW_NUM);
+            /* verilator lint_on UNSIGNED */
             faTouchEntry[p] = FaRowWayToEntry(port.replArrayIndexIn[p],
                                               port.replArrayDataIn[p]);
         end
@@ -284,18 +327,52 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
                 .rv( dataArrayDirtyOut[way] )
             );
 
-            // Tag array (per-way, FA-width tag + valid)
-            BlockTrueDualPortRAM #(
-                .ENTRY_NUM( DCACHE_INDEX_NUM ),
-                .ENTRY_BIT_SIZE( $bits(DCacheTagValidPath) )
-            ) tagArray (
-                .clk( port.clk ),
-                .we( tagArrayWE[way] ),
-                .rwa( tagArrayIndex ),
-                .wv( tagArrayIn ),
-                .rv( tagArrayOutTmp[way] )
-            );
+            // Tag region N (per-way, narrow SA-width word {valid, tag}).
+            // Full DCACHE_INDEX_NUM depth — the same geometry as the
+            // plain DCache tag array, so it maps to the already-proven
+            // 64x14 SRAM macro; rows 0..FA_ROW_NUM-1 are never stored
+            // or served (region W owns them).
+            if (HYB_TAG_HAS_REGION_N) begin : tagRegionN
+                BlockTrueDualPortRAM #(
+                    .ENTRY_NUM( DCACHE_INDEX_NUM ),
+                    .ENTRY_BIT_SIZE( HYB_NARROW_TAG_BITS )
+                ) tagArray (
+                    .clk( port.clk ),
+                    .we( tagNWE[way] ),
+                    .rwa( tagArrayIndex ),
+                    .wv( tagNIn ),
+                    .rv( tagNOut[way] )
+                );
+            end
+            else begin : tagRegionN_tie
+                // Pure-FA geometry (INDEX_NUM == FA_ROW_NUM): no narrow
+                // region exists; region W serves every row.
+                for (genvar p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                    assign tagNOut[way][p] = '0;
+                end
+            end
         end
+
+        // Tag region W: FA rows, full-width words, flip-flops.
+        // Exposes the valid plane consumed below (replaces the shadow
+        // tagValidBitmap at C3 of the build order).
+        HybFaTagArray #(
+            .ROW_NUM( DCACHE_FA_ROW_NUM ),
+            .WAY_NUM( DCACHE_WAY_NUM ),
+            .TAG_WIDTH( DCACHE_TAG_BIT_WIDTH ),
+            .PORT_NUM( DCACHE_ARRAY_PORT_NUM )
+        ) tagRegionW (
+            .clk( port.clk ),
+            .rst( port.rst ),
+            .row( tagWRow ),
+            .we( tagWWE ),
+            .writeWay( tagWWay ),
+            .writeTag( tagWWriteTag ),
+            .writeValid( tagWWriteValid ),
+            .readTag( tagWReadTag ),
+            .readValid( tagWReadValid ),
+            .validBits( tagWValidBits )
+        );
 
         // SA per-set LRU arrays (7 × 1-bit, 64 entries each)
         for (genvar i = 0; i < DCACHE_TREE_LRU_STATE_BIT_NUM; i++) begin
@@ -358,9 +435,6 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             end
         end
 
-        // Vivado hack
-        tagArrayOut = tagArrayOutTmp;
-
         // --- Way select and output extraction ---
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             dataArrayReadWay[p] =
@@ -369,7 +443,7 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             port.dataArrayDirtyOut[p] = dataArrayDirtyOut[dataArrayReadWay[p]][p];
         end
 
-        // --- Tag signals ---
+        // --- Tag signals: region routing ---
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             tagArrayIndex[p]    = port.tagArrayIndexIn[p];
             tagArrayIn[p].tag   = port.tagArrayDataIn[p];
@@ -378,7 +452,23 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
                 tagArrayWE[way][p] =
                     port.tagArrayWE[p] && (way == port.tagArrayWriteWay[p]);
+            end
+        end
 
+        // Merged read view: select by the read-stage region register,
+        // zero-extending region N's narrow tag to the full width.
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                if (tagWasRegionW[p]) begin
+                    tagArrayOut[way][p].tag   = tagWReadTag[way][p];
+                    tagArrayOut[way][p].valid = tagWReadValid[way][p];
+                end
+                else begin
+                    tagArrayOut[way][p].tag =
+                        DCacheTagPath'(tagNOut[way][p][DCACHE_SA_TAG_BIT_WIDTH-1:0]);
+                    tagArrayOut[way][p].valid =
+                        tagNOut[way][p][HYB_NARROW_TAG_BITS-1];
+                end
                 port.tagArrayDataOut[way][p]  = tagArrayOut[way][p].tag;
                 port.tagArrayValidOut[way][p] = tagArrayOut[way][p].valid;
             end
@@ -419,7 +509,66 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
                 saReplArrayIn[i][0] = 0;
             end
         end
+
+        // --- Tag region write routing ---
+        // Placed after the reset override so the reset sweep (which
+        // rewrites tagArrayWE/Index/In above) is routed too: the sweep
+        // covers region N; region W is flash-cleared by the FF module,
+        // so its writes are gated off during reset.
+        for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            /* verilator lint_off UNSIGNED */
+            tagIndexIsRegionW[p] = !HYB_TAG_HAS_REGION_N ||
+                (32'(tagArrayIndex[p]) < DCACHE_FA_ROW_NUM);
+            /* verilator lint_on UNSIGNED */
+
+            // Region W: single-way write from the logical port write.
+            tagWRow[p]        = HYB_FA_ROW_W'(tagArrayIndex[p]);
+            tagWWE[p]         = !port.rst && port.tagArrayWE[p] &&
+                                tagIndexIsRegionW[p];
+            tagWWay[p]        = port.tagArrayWriteWay[p];
+            tagWWriteTag[p]   = tagArrayIn[p].tag;
+            tagWWriteValid[p] = tagArrayIn[p].valid;
+
+            // Region N: per-way write, narrow word {valid, saTag}.
+            tagNIn[p] = {tagArrayIn[p].valid,
+                         tagArrayIn[p].tag[DCACHE_SA_TAG_BIT_WIDTH-1:0]};
+            for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
+                tagNWE[way][p] = tagArrayWE[way][p] && !tagIndexIsRegionW[p];
+            end
+        end
     end
+
+`ifndef RSD_SYNTHESIS
+    // Two-region invariants (design doc §4.1):
+    //  - a region-N write must carry a zero-extended SA tag (upper bits
+    //    zero) — SA tags are zero-extended by construction, and once
+    //    lines can survive mode switches the upper bits are no longer
+    //    don't-care;
+    //  - in FA mode, no tag write may set valid at a region-N row
+    //    (Phase 2's probe writes only valid=FALSE there).
+    generate
+        if (HYB_TAG_HAS_REGION_N) begin : gen_region_asserts
+            always_ff @(posedge port.clk) begin
+                if (!port.rst) begin
+                    for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                        if (port.tagArrayWE[p] && !tagIndexIsRegionW[p]) begin
+                            if (tagArrayIn[p].tag[DCACHE_TAG_BIT_WIDTH-1:DCACHE_SA_TAG_BIT_WIDTH]
+                                != '0
+                            ) begin
+                                $error("HybDCacheArray: region-N tag write with nonzero upper bits (port %0d row %0d tag %0h)",
+                                    p, tagArrayIndex[p], tagArrayIn[p].tag);
+                            end
+                            if (port.activeFA && tagArrayIn[p].valid) begin
+                                $error("HybDCacheArray: FA-mode valid tag write to region N (port %0d row %0d)",
+                                    p, tagArrayIndex[p]);
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    endgenerate
+`endif
 
 endmodule : HybDCacheArray
 
@@ -916,10 +1065,18 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
 
         // --- FA search-table snoop: tag writes at their true ADDR stage ---
         // (the retired FSM snooped one cycle late, at the TAG stage)
+        // Gated to region-W rows: stSnoopRow truncates the index to
+        // FA_ROW_W bits, so an ungated write at row >= FA_ROW_NUM (flush
+        // walk; Phase-2 probes) would alias onto an FA row and spuriously
+        // restart in-flight searches (design doc §4.2.2).
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+            /* verilator lint_off UNSIGNED */
             stSnoopWE[p]    = port.activeFA && DCACHE_FA_ROW_NUM > 1 &&
                               port.cacheArrayInGrant[p] &&
-                              muxIn[port.cacheArrayInSel[p]].tagWE;
+                              muxIn[port.cacheArrayInSel[p]].tagWE &&
+                              (32'(muxIn[port.cacheArrayInSel[p]].indexIn) <
+                               DCACHE_FA_ROW_NUM);
+            /* verilator lint_on UNSIGNED */
             stSnoopRow[p]   = FA_ROW_W'(muxIn[port.cacheArrayInSel[p]].indexIn);
             stSnoopWay[p]   = muxIn[port.cacheArrayInSel[p]].evictWay;
             stSnoopTag[p]   = muxIn[port.cacheArrayInSel[p]].tagDataIn;
@@ -1177,7 +1334,11 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                     port.replArrayWE[p] = TRUE;
                     port.replArrayDataIn[p] = muxInReg[p].evictWay;
                 end
-                else if (muxInReg[p].isVictimEviction) begin
+                else if (muxInReg[p].isVictimEviction || muxInReg[p].isFlushReq) begin
+                    // Victim and flush READS are not accesses: they must
+                    // not update replacement state (the flush read's
+                    // repIsHit compares against tag-of-0 and could
+                    // otherwise touch tag-0 rows; design doc §4.2.3).
                     port.replArrayWE[p] = FALSE;
                 end
                 else begin
@@ -2174,7 +2335,6 @@ module HybDCache(
     logic activeFA;
     logic pendingFA;
     HybSwitchPhase switchPhase;
-    logic prevFA_Mode;
 
     // Internal interface for shared arrays
     HybDCacheIF hybPort(lsu.clk, lsu.rst, lsu.rstStart);
@@ -2514,21 +2674,41 @@ module HybDCache(
     // =========================================================================
     // Switch FSM
     // =========================================================================
-    // Detect mode change from CSR
-
+    // Trigger is LEVEL-based on the mode disagreement (activeFA !=
+    // mcachectl.fa_mode), not edge-based: an edge landing while a switch
+    // is in flight would be silently absorbed, leaving activeFA
+    // permanently inconsistent with the CSR (design doc §4.2.4). A
+    // mismatch that survives a completed switch (a second CSR write
+    // mid-switch) simply starts the next switch from HYB_NORMAL.
+    //
+    // The exported dcacheModeMismatch is masked once the switch has
+    // advanced past HYB_FLUSH_WAIT: CacheFlushManager returns to
+    // PHASE_FREE off dcFlushComplete BEFORE activeFA flips at HYB_SWAP,
+    // and an unmasked level would re-trigger a spurious second flush in
+    // that window. It stays asserted through HYB_FLUSH_WAIT so the
+    // request cannot be lost if the manager is busy (e.g. a FENCE.I
+    // flush in flight) when the CSR write lands.
+    //
+    // Pure-FA build: mode switching is disabled (the FSM never leaves
+    // HYB_NORMAL); a CSR write still triggers the flush via the
+    // ModeChanged pulse — "CSR write flushes, swap inert" — and the
+    // level form would flush-storm on the permanent activeFA=1 vs
+    // fa_mode=0 disagreement.
+    assign cacheSystem.dcacheModeMismatch = HYB_PURE_FA
+        ? cacheSystem.dcacheFA_ModeChanged
+        : ((switchPhase == HYB_NORMAL || switchPhase == HYB_FLUSH_WAIT) &&
+           (activeFA != cacheSystem.dcacheFA_Mode));
 
     always_ff @(posedge lsu.clk) begin
         if (lsu.rst) begin
             activeFA <= HYB_PURE_FA;
             pendingFA <= HYB_PURE_FA;
             switchPhase <= HYB_NORMAL;
-            prevFA_Mode <= FALSE;
         end
         else begin
-            prevFA_Mode <= cacheSystem.dcacheFA_Mode;
             case (switchPhase)
                 HYB_NORMAL: begin
-                    if (!HYB_PURE_FA && cacheSystem.dcacheFA_Mode != prevFA_Mode) begin
+                    if (!HYB_PURE_FA && activeFA != cacheSystem.dcacheFA_Mode) begin
                         pendingFA <= cacheSystem.dcacheFA_Mode;
                         switchPhase <= HYB_FLUSH_WAIT;
                     end
@@ -2549,6 +2729,33 @@ module HybDCache(
             endcase
         end
     end
+
+`ifndef RSD_SYNTHESIS
+    // Steady-state consistency (HYB builds only — the pure-FA build has
+    // a permanent, intended disagreement): a mode mismatch observed in
+    // HYB_NORMAL must launch a switch within a cycle; if it persists,
+    // the level trigger is broken and FA protection may silently be off.
+    generate
+        if (!HYB_PURE_FA) begin : gen_switch_watchdog
+            logic [3:0] mismatchStuckCnt;
+            always_ff @(posedge lsu.clk) begin
+                if (lsu.rst) begin
+                    mismatchStuckCnt <= '0;
+                end
+                else if (switchPhase == HYB_NORMAL &&
+                         activeFA != cacheSystem.dcacheFA_Mode) begin
+                    mismatchStuckCnt <= mismatchStuckCnt + 1;
+                    if (mismatchStuckCnt >= 8) begin
+                        $error("HybDCache: activeFA disagrees with mcachectl.fa_mode but no switch is launching");
+                    end
+                end
+                else begin
+                    mismatchStuckCnt <= '0;
+                end
+            end
+        end
+    endgenerate
+`endif
 
     // =========================================================================
     // CacheFlushManager and memory bus wiring

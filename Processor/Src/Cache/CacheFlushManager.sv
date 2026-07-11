@@ -70,7 +70,10 @@ module CacheFlushManager(
                 nextPhase = PHASE_SEND_REQUEST;
                 nextTriggeredByFenceI = TRUE;
             end
-            else if (cacheSystem.dcacheFA_ModeChanged) begin
+            else if (cacheSystem.dcacheModeMismatch) begin
+                // Level-based in the HYB build: stays asserted while the
+                // switch FSM waits, so a mode change landing while this
+                // manager is busy (e.g. a FENCE.I flush) is not lost.
                 nextPhase = PHASE_SEND_REQUEST;
                 nextTriggeredByFenceI = FALSE;
             end

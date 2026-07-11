@@ -34,6 +34,12 @@ interface CacheSystemIF( input logic clk, rst );
     // Cache mode control from CSR
     logic dcacheFA_Mode;
     logic dcacheFA_ModeChanged;
+    // Flush trigger for mode switches, driven by the DCache. Level-based
+    // in the HYB build (activeFA != dcacheFA_Mode, masked once a switch
+    // is underway) so a CSR write landing mid-switch is not silently
+    // lost; edge-based passthrough elsewhere
+    // (notes/HybDCache_TwoRegion_Design.md §4.2.4).
+    logic dcacheModeMismatch;
 
 
     modport ICache(
@@ -64,7 +70,8 @@ interface CacheSystemIF( input logic clk, rst );
     output
         dcMemAccessReq,
         dcFlushReqAck,
-        dcFlushComplete
+        dcFlushComplete,
+        dcacheModeMismatch
     );
 
     modport MemoryAccessController(
@@ -87,7 +94,7 @@ interface CacheSystemIF( input logic clk, rst );
         icFlushComplete,
         dcFlushReqAck,
         dcFlushComplete,
-        dcacheFA_ModeChanged,
+        dcacheModeMismatch,
     output
         icFlushReq,
         dcFlushReq,
