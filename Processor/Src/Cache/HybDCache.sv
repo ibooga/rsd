@@ -185,7 +185,6 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
     // FA global tree-LRU (active in FA mode)
     // =========================================================================
     FaDCacheEntryPath globalEvictEntry;
-    logic [FADCACHE_TOTAL_ENTRIES-1:0] tagValidBitmap;
     DCacheWayPath faReplResult[DCACHE_ARRAY_PORT_NUM];
 
     // Combined eviction way output
@@ -249,6 +248,15 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             faReserveSlot[m] = ($clog2(MSHR_NUM > 1 ? MSHR_NUM : 2))'(m);
     end
 
+    // The valid plane comes straight from the region-W FF module: state
+    // that cannot diverge needs no maintenance rules. This replaced the
+    // tagValidBitmap shadow register, which had (a) a row-truncation
+    // aliasing bug (FA-mode tag writes at rows >= FA_ROW_NUM wrapped
+    // into it) and (b) an entry leak: its speculative set-at-reserve was
+    // never undone when a fill was abandoned (isAllocatorLoadFlushed),
+    // permanently excluding the entry from invalid-first selection. The
+    // reserve-time speculative set itself is subsumed by the selector's
+    // reservedMask exclusion (design doc §4.3).
     FaVictimSelector #(
         .ENTRY_NUM(FADCACHE_TOTAL_ENTRIES),
         .RESERVATION_NUM(MSHR_NUM),
@@ -258,7 +266,7 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
     ) victimSelector (
         .clk(port.clk),
         .rst(port.rst),
-        .entryValidBitmap(tagValidBitmap),
+        .entryValidBitmap(tagWValidBits),
         .touchValid(faTouchValid),
         .touchEntry(faTouchEntry),
         .reserveReq(port.faVictimReserve),
@@ -272,27 +280,6 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
     always_comb begin
         for (int m = 0; m < MSHR_NUM; m++)
             port.faVictimReserveEntry[m] = faReserveEntry[m];
-    end
-
-    // Tag valid bitmap
-    always_ff @(posedge port.clk) begin
-        if (port.rst) begin
-            tagValidBitmap <= '0;
-        end
-        else if (port.activeFA) begin
-            for (int i = 0; i < MSHR_NUM; i++) begin
-                if (port.faVictimReserve[i])
-                    tagValidBitmap[port.faVictimReserveEntry[i]] <= 1'b1;
-            end
-            for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
-                for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
-                    if (tagArrayWE[way][p]) begin
-                        tagValidBitmap[FaRowWayToEntry(tagArrayIndex[p], DCacheWayPath'(way))]
-                            <= tagArrayIn[p].valid;
-                    end
-                end
-            end
-        end
     end
 
     // =========================================================================
