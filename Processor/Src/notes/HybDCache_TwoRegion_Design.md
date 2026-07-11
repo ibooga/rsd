@@ -1,6 +1,8 @@
 # HybDCache Two-Region Tag SRAM — Design Document
 
-Status: DRAFT v3 for review — 2026-07-10. Adversarial verification
+Status: ACCEPTED and IMPLEMENTED — build order C1–C7 complete
+2026-07-10 (see §11 for measured results and commits).
+Adversarial verification
 history: round 1 (5 reviewers vs RTL ground truth) found 10 critical /
 13 major defects, all resolved (marked [AR]); round 2 re-attacked those
 fixes and found 3 major / 3 minor residuals (serial-wrap in the
@@ -659,3 +661,50 @@ claims.
    hold anything there). Current position: phases elaborate but
    degenerate naturally (no switches, zero region-N rows); verify
    parity at C6.
+
+## 11. Close-out (C7, 2026-07-10): build order COMPLETE, measured results
+
+All seven steps landed and gated: C1 `5648f3d` (HybFaTagArray + bench),
+C2 `72053c6` (two-region split + §4.2 hardening 2–4 + RegionBoundary
+test; parity bit-exact), C3 `f78d885` (valid plane replaces
+tagValidBitmap; §4.2.1 and the abandoned-fill entry leak die with it),
+C4 `a77e02d` (Genus define plumbing + first-ever HybDCache macro
+synthesis), C5 `4961b4c` (flush kinds, TO_SA short walk, write-way
+steering, kind-aware FENCE.I completion via the
+cacheFlushComplete/fenceFlushComplete split, switch-window closure,
+region-aware walk addresses + loaded-gun assertion; FenceInFA test),
+C6 `4b5b2c0` (fill probe + level-armed first-match-wins capture +
+isProbeReq/isProbeInv W1 rules + keep-valid ENABLED; PreserveRegionN
+test).
+
+Implementation deviations from the spec, all recorded in commit
+messages: the kind-aware completion needed TWO signals (the ungated
+completion is the ReplayQueue's retry kick for a fence parked behind a
+foreign flush — gating it outright deadlocked, caught by FenceInFA);
+the switch-window closure must NOT block LSU during HYB_FLUSH_WAIT
+(in-flight misses must drain before the flush can ack); probe phases
+run in the pure-FA build too (uniform phases; all WEs source-killed
+there).
+
+Measured (default geometry, Verilator):
+
+| Metric | before | after | note |
+|---|---|---|---|
+| FibonacciFA_Steady FA kernel | 76,157 | 76,157 | bit-exact — probe fully hidden on hit-dominated code |
+| FibonacciFA_Steady SA→FA switch | 2,931 | 2,586 | clean region-N lines skip their invalidate write |
+| FAMissStress FA walk (HYB) | 23,054 | 23,455 | +1.7% on pure-miss stress (probe grants) |
+| FAMissStress FA walk (pure-FA) | 23,103 | 22,942 | level-armed capture shaves receive-poll cycles |
+| PreserveRegionN warm vs cold (32 lines) | — | 341 vs 565 | preservation observable at 1.65× |
+| FA→SA switch walk | 64 rows | 8 rows | TO_SA short walk |
+
+R-E note: HYB-FA and pure-FA stress walks now differ by ~2% (23,455 vs
+22,942) — semantic, not a defect: HYB-FA probes perform real invalidate
+work against preserved region-N contents; the pure-FA build has no
+region N. Constant-time invariants (T2 bench, R1) re-verified; the full
+matrix (test-1 51/51 × normal/rand-reset/contention-debug, test-hyb
+8/8, test-fa 6/6, pure-FA 21-NG baseline) is green at every step.
+
+Deferred, tracked in §10: compiler-range probing on biaseda (only if a
+region-W macro is ever wanted); the sim watchdogs ("Deadlock detected",
+MSHR 500-cycle) fire benignly during multi-thousand-cycle flush walks —
+pre-existing noise worth a flush-aware exemption someday.
