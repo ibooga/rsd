@@ -156,6 +156,7 @@ CORE_MODULES = \
 	Cache/HybDCacheIF.sv \
 	Cache/FaSearchTable.sv \
 	Cache/FaVictimSelector.sv \
+	Cache/HybFaTagArray.sv \
 	Cache/HybDCache.sv \
 	Cache/ICache.sv \
 	Cache/MemoryAccessController.sv \
