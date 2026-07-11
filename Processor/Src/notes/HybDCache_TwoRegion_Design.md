@@ -176,7 +176,21 @@ and overtakes the fixed FF overhead as SA depth or PA width grows
 medium is what enables the valid plane, flash clear, and the §4.2 bug
 eliminations. If area at small geometries ever matters more, probing
 64×20 legality on biaseda reopens the uniform-macro option (§10).
-Phase 1's Genus run replaces these estimates with measurements.
+
+**MEASURED (C4 gate, 2026-07-10, Genus ssg 0.81V 125C, 10 ns, cache
+define only — comparable with the Jul-09 plain-DCache baseline):**
+first-ever HybDCache macro synthesis; all 18 macros mapped;
+`HybDCacheArray` present in the netlist (guard passed); slack +5,372 ps
+(plain baseline: +5,550 ps).
+
+| Block | Area (µm²) | Note |
+|---|---|---|
+| tagRegionW (HybFaTagArray FFs) | 8,620 | below the 12–14 k estimate |
+| region-N tag macros (8× 64×14) | 21,261 | identical to plain DCache |
+| two-region tags total | 29,881 | vs hypothetical 64×20 ≈ 24 k (unproven) |
+| data macros (8× 64×64) | 67,610 | unchanged |
+| dCache module total | 121,410 | plain DCache: 104,367 (+17 k = FF tags + FA controllers/search table/victim selector) |
+| Core total | 946,893 | plain: 927,828 |
 
 ## 4. Phase 1 — RTL restructuring (flush-everything switches kept)
 

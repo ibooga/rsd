@@ -202,6 +202,15 @@ if { [info exists env(RSD_GENUS_SOURCE_FILES)] } {
 }
 
 set my_defines {RSD_SYNTHESIS RSD_SYNTHESIS_GENUS}
+# Configuration defines from the environment (set by Makefile.genus.mk;
+# Genus reads neither RSD_SRC_CFG nor SynthesisMacros.sv, so e.g.
+# RSD_USE_HYB_DCACHE must arrive through here).
+if { [info exists env(RSD_GENUS_EXTRA_DEFINES)] } {
+    foreach d $env(RSD_GENUS_EXTRA_DEFINES) {
+        lappend my_defines $d
+    }
+    puts "Extra defines: $env(RSD_GENUS_EXTRA_DEFINES)"
+}
 
 puts ""
 puts "Reading HDL files..."
@@ -215,6 +224,20 @@ puts "Elaborating design: $design_name"
 elaborate $design_name
 
 check_design -unresolved
+
+# Guard against silent configuration fallback: when synthesizing the HYB
+# config, the elaborated hierarchy must contain HybDCacheArray — a
+# define-plumbing failure would otherwise re-synthesize the plain DCache
+# with a clean check_design and plausible-looking numbers.
+if { [lsearch -exact $my_defines RSD_USE_HYB_DCACHE] >= 0 } {
+    set hyb_insts [get_cells -hierarchical -filter "ref_name =~ HybDCacheArray*" -quiet]
+    if { [llength $hyb_insts] == 0 } {
+        puts "Error: RSD_USE_HYB_DCACHE is set but no HybDCacheArray instance"
+        puts "       exists in the elaborated netlist - define plumbing failed."
+        exit 1
+    }
+    puts "HYB config check: [llength $hyb_insts] HybDCacheArray instance(s) present."
+}
 
 # ------------------------------------------------------------------------------
 # 4b. Hierarchy Preservation & SRAM Macro Handling

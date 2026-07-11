@@ -18,6 +18,17 @@ GENUS_SOURCE_FILES = $(TYPES) $(CORE_MODULES)
 # We export them so the TCL script can pick them up
 export RSD_GENUS_SOURCE_FILES = $(GENUS_SOURCE_FILES)
 
+# Extra Verilog defines for Genus. Genus reads NEITHER RSD_SRC_CFG nor
+# SynthesisMacros.sv — its define list is passed via this variable to the
+# tcl scripts. By default only the cache-configuration define is derived
+# from RSD_SRC_CFG (RSD_USE_HYB_DCACHE / RSD_USE_FA_DCACHE), keeping the
+# rest of the synthesis config comparable with earlier plain-DCache runs.
+# Override for full-config synthesis:
+#   make -f Makefile.genus.mk ... GENUS_EXTRA_DEFINES="RSD_USE_HYB_DCACHE RSD_MARCH_FP_PIPE"
+GENUS_CACHE_DEFINES = $(patsubst +define+%,%,$(filter +define+RSD_USE_%,$(RSD_SRC_CFG)))
+GENUS_EXTRA_DEFINES ?= $(GENUS_CACHE_DEFINES)
+export RSD_GENUS_EXTRA_DEFINES = $(GENUS_EXTRA_DEFINES)
+
 # ------------------------------------------------------------------------------
 # TSMC 28nm Synthesis Configuration
 # ------------------------------------------------------------------------------
