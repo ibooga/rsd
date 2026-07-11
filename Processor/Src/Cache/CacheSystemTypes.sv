@@ -210,10 +210,25 @@ package CacheSystemTypes;
         MSHR_PHASE_MISS_READ_MEM_RECEIVE = 15,      // Read from a main memory to a cache.
         MSHR_PHASE_UNCACHABLE_WRITE_TO_MEM = 16,    // (Uncachable store) Write data to a main memory.
         MSHR_PHASE_UNCACHABLE_WRITE_COMPLETE = 17,  // (Uncachable store) Write data to a main memory.
+
+        // TO_FA keep-valid pass: clear a dirty region-N line's dirty bit
+        // WITHOUT invalidating it (dataWE=1, byteWE='0, dirtyIn=0,
+        // tagWE=0; the mux steers flush writes to the walked way).
+        MSHR_PHASE_FLUSH_DIRTY_CLEAR = 18,
+
+        // FA-mode fill probe (HybDCache_TwoRegion_Design.md §5.3): every
+        // cachable FA-mode miss probes region N at the miss's SA index,
+        // overlapped with the memory fetch (level-armed line capture),
+        // and invalidates a matching preserved SA line so FA dirty
+        // evictions can never leave a stale region-N copy.
+        MSHR_PHASE_PROBE_REQUEST = 19,              // Read region-N tags at the SA index.
+        MSHR_PHASE_PROBE_RECEIVE_TAG = 20,          // Compare; find the matching way.
+        MSHR_PHASE_PROBE_INVALIDATE = 21,           // Unconditional write access; tagWE only on match.
+
         // MSHR_PHASE_MISS_WRITE_CACHE_REQUEST and MSHR_PHASE_MISS_HANDLING_COMPLETE
         // must be the highest numbers in the following order.
-        MSHR_PHASE_MISS_WRITE_CACHE_REQUEST = 18,   // (Cachable load/store) Write data to a cache.
-        MSHR_PHASE_MISS_HANDLING_COMPLETE = 19
+        MSHR_PHASE_MISS_WRITE_CACHE_REQUEST = 22,   // (Cachable load/store) Write data to a cache.
+        MSHR_PHASE_MISS_HANDLING_COMPLETE = 23
 
     } MSHR_Phase;
 
@@ -241,6 +256,19 @@ package CacheSystemTypes;
 
         // Line data is shared by "new" and "victim".
         DCacheLinePath line;
+
+        // Level-armed memory-result capture: cleared when the line fetch
+        // is accepted (serial assigned), set by the FIRST serial match in
+        // any subsequent phase (first-match-wins — the 2-bit serial is
+        // shared with the ICache and wraps at 4 read-acks; memory read
+        // returns are in-order, so the first match is this MSHR's own).
+        // Lets the probe phases run under the memory shadow without
+        // losing the one-cycle memAccessResult pulse.
+        logic lineArrived;
+
+        // FA fill probe: matching region-N way found by PROBE_RECEIVE_TAG.
+        logic probeMatchValid;
+        DCacheWayPath probeMatchWay;
 
         // An MSHR entry can be invalid when
         // its allocator is load and has bypassed data.
@@ -288,6 +316,13 @@ package CacheSystemTypes;
         logic           isVictimEviction;
         // For flush
         logic           isFlushReq;
+        // FA fill probe accesses (HybDCache_TwoRegion_Design.md §5.3).
+        // Two flags, not one: the read (isProbeReq) is a collision-window
+        // READ VICTIM; the invalidate (isProbeInv) counts as a same-index
+        // WRITER for window W1 unconditionally — keyed on the access, not
+        // on its (match-dependent, secret) tagWE.
+        logic           isProbeReq;
+        logic           isProbeInv;
     } DCachePortMultiplexerIn;
 
     typedef struct packed   // DCachePortMultiplexerTagOut

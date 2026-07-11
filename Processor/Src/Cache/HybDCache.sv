@@ -668,7 +668,6 @@ module HybDCacheArbiter(HybDCacheIF.HybDCacheArbiter port);
 
     // Same-index interlock classification (see the grant loop)
     DCacheIndexPath reqIndex[DCACHE_MUX_PORT_NUM];
-    logic reqIsWriter[DCACHE_MUX_PORT_NUM];
     logic conflict;
 
     // Store deferral: a colliding store is denied for at most ONE cycle.
@@ -701,13 +700,9 @@ module HybDCacheArbiter(HybDCacheIF.HybDCacheArbiter port);
         for (int r = 0; r < DCACHE_MUX_PORT_NUM; r++) begin
             if (r < DCACHE_LSU_PORT_NUM) begin
                 reqIndex[r] = port.lsuMuxIn[r].indexIn;
-                reqIsWriter[r] = (r >= DCACHE_LSU_READ_PORT_NUM);
             end
             else begin
                 reqIndex[r] = port.mshrCacheMuxIn[r - DCACHE_LSU_PORT_NUM].indexIn;
-                reqIsWriter[r] =
-                    port.mshrCacheMuxIn[r - DCACHE_LSU_PORT_NUM].tagWE ||
-                    port.mshrCacheMuxIn[r - DCACHE_LSU_PORT_NUM].dataWE;
             end
         end
 
@@ -1325,7 +1320,13 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                 port.replArrayWE[p] = FALSE;
             end
             else begin
-                if (muxInReg[p].tagWE) begin
+                if (muxInReg[p].isProbeReq || muxInReg[p].isProbeInv) begin
+                    // Probe accesses never update replacement state: a
+                    // match-gated touch would make FA victim selection a
+                    // function of region-N contents (design doc §5.3).
+                    port.replArrayWE[p] = FALSE;
+                end
+                else if (muxInReg[p].tagWE) begin
                     port.replArrayWE[p] = TRUE;
                     port.replArrayDataIn[p] = muxInReg[p].evictWay;
                 end
@@ -1558,12 +1559,23 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                     m = int'(port.cacheArrayInSel[p]) - DCACHE_LSU_PORT_NUM;
                     isVictimReadAddr =
                         (muxIn[port.cacheArrayInSel[p]].isVictimEviction ||
-                         muxIn[port.cacheArrayInSel[p]].isFlushReq) &&
+                         muxIn[port.cacheArrayInSel[p]].isFlushReq ||
+                         muxIn[port.cacheArrayInSel[p]].isProbeReq) &&
                         !muxIn[port.cacheArrayInSel[p]].tagWE;
                     if (isVictimReadAddr) begin
                         w1 = FALSE;
                         for (int q = 0; q < DCACHE_ARRAY_PORT_NUM; q++) begin
-                            if (q != p && port.tagArrayWE[q] &&
+                            // A granted PROBE_INVALIDATE access counts as a
+                            // same-index writer UNCONDITIONALLY (keyed on
+                            // the flag, not on its match-dependent tagWE) —
+                            // otherwise a concurrent same-index probe's
+                            // retry would reveal whether the OTHER miss's
+                            // address was warm in the last SA epoch
+                            // (design doc §5.3 W1 rule).
+                            if (q != p &&
+                                (port.tagArrayWE[q] ||
+                                 (port.cacheArrayInGrant[q] &&
+                                  muxIn[port.cacheArrayInSel[q]].isProbeInv)) &&
                                 port.tagArrayIndexIn[q] == port.tagArrayIndexIn[p])
                                 w1 = TRUE;
                         end
@@ -1873,6 +1885,8 @@ module HybDCacheMissHandler(
             port.mshrCacheMuxIn[i].evictWay = mshr[i].evictWay;
             port.mshrCacheMuxIn[i].isVictimEviction = FALSE;
             port.mshrCacheMuxIn[i].isFlushReq = FALSE;
+            port.mshrCacheMuxIn[i].isProbeReq = FALSE;
+            port.mshrCacheMuxIn[i].isProbeInv = FALSE;
 
             port.mshrMemReq[i] = FALSE;
             port.mshrMemMuxIn[i].data = mshr[i].line;
@@ -1900,6 +1914,9 @@ module HybDCacheMissHandler(
                         nextMSHR[i].victimReceived = FALSE;
                         nextMSHR[i].memSerial = '0;
                         nextMSHR[i].memWSerial = '0;
+                        nextMSHR[i].lineArrived = FALSE;
+                        nextMSHR[i].probeMatchValid = FALSE;
+                        nextMSHR[i].probeMatchWay = '0;
                         nextMSHR[i].canBeInvalid = FALSE;
                         nextMSHR[i].isAllocatorLoadFlushed = FALSE;
                         nextMSHR[i].isAllocatedByStore = portIsAllocatedByStore[i];
@@ -1927,6 +1944,9 @@ module HybDCacheMissHandler(
                         nextMSHR[i].valid = TRUE;
                         nextMSHR[i].newAddr = '0;
                         nextMSHR[i].newValid = FALSE;
+                        nextMSHR[i].lineArrived = FALSE;
+                        nextMSHR[i].probeMatchValid = FALSE;
+                        nextMSHR[i].probeMatchWay = '0;
                         nextMSHR[i].victimValid = FALSE;
                         nextMSHR[i].victimDirty = FALSE;
                         nextMSHR[i].victimReceived = FALSE;
@@ -1998,7 +2018,15 @@ module HybDCacheMissHandler(
                     end
                     else begin
                         nextMSHR[i].victimValid = FALSE;
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
+                        // TO_FA keep-valid pass, region-N rows: an invalid
+                        // entry needs no write at all — skip to CHECK.
+                        /* verilator lint_off UNSIGNED */
+                        if (port.flushKind == DC_FLUSH_TO_FA &&
+                            32'(mshr[i].flushIndex) >= DCACHE_FA_ROW_NUM)
+                            nextMSHR[i].phase = MSHR_PHASE_FLUSH_CHECK;
+                        else
+                            nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
+                        /* verilator lint_on UNSIGNED */
                     end
                 end
 
@@ -2012,8 +2040,46 @@ module HybDCacheMissHandler(
                         nextMSHR[i].victimReceived = TRUE;
                         nextMSHR[i].line = port.mshrCacheMuxDataOut[i].dataDataOut;
                         nextMSHR[i].victimDirty = port.mshrCacheMuxDataOut[i].dataDirtyOut;
-                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
+                        // TO_FA keep-valid pass, region-N rows: preserved
+                        // SA lines are written back (dirty) but stay
+                        // VALID — clean lines need no write; dirty lines
+                        // take the dirty-clear write, then writeback
+                        // (design doc §5.1/§5.2).
+                        /* verilator lint_off UNSIGNED */
+                        if (port.flushKind == DC_FLUSH_TO_FA &&
+                            32'(mshr[i].flushIndex) >= DCACHE_FA_ROW_NUM)
+                            nextMSHR[i].phase =
+                                port.mshrCacheMuxDataOut[i].dataDirtyOut ?
+                                MSHR_PHASE_FLUSH_DIRTY_CLEAR :
+                                MSHR_PHASE_FLUSH_CHECK;
+                        else
+                            nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_INVALIDATE;
+                        /* verilator lint_on UNSIGNED */
                     end
+                end
+
+                MSHR_PHASE_FLUSH_DIRTY_CLEAR: begin
+                    // Clear the walked way's dirty bit without touching
+                    // tag/valid/data: dataWE=1 with byteWE='0 (the dirty
+                    // array's WE follows dataWE and is not byte-gated);
+                    // the write way is steered from evictWay by the
+                    // isFlushReq override in the mux — with tagWE=0 it
+                    // would otherwise land on repHitWay (design doc §5.2).
+                    port.mshrCacheReq[i] = TRUE;
+                    port.mshrCacheMuxIn[i].indexIn = mshr[i].flushIndex;
+                    port.mshrCacheMuxIn[i].tagWE = FALSE;
+                    port.mshrCacheMuxIn[i].tagValidIn = FALSE;
+                    port.mshrCacheMuxIn[i].dataWE = TRUE;
+                    port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
+                    port.mshrCacheMuxIn[i].dataByteWE = '0;
+                    port.mshrCacheMuxIn[i].dataDirtyIn = FALSE;
+                    port.mshrCacheMuxIn[i].isFlushReq = TRUE;
+                    port.mshrCacheMuxIn[i].evictWay = mshr[i].flushWay;
+                    if (port.mshrCacheGrt[i])
+                        // Reached only for dirty lines: write back next.
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_WRITE_TO_MEM;
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_FLUSH_DIRTY_CLEAR;
                 end
 
                 MSHR_PHASE_FLUSH_VICTIM_INVALIDATE: begin
@@ -2203,19 +2269,128 @@ module HybDCacheMissHandler(
                         port.mshrMemMuxIn[i].addr = HybToLineAddrFromFullAddr(mshr[i].newAddr);
                         if (port.mshrMemGrt[i] && port.mshrMemMuxOut[i].ack) begin
                             nextMSHR[i].memSerial = port.mshrMemMuxOut[i].serial;
-                            nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_RECEIVE;
+                            // Arm the level-armed line capture for this
+                            // serial (first-match-wins from here on).
+                            nextMSHR[i].lineArrived = FALSE;
+                            // FA-mode cachable misses probe region N under
+                            // the memory shadow; SA and uncachable go
+                            // straight to the receive wait.
+                            nextMSHR[i].phase =
+                                (port.activeFA && !mshr[i].isUncachable)
+                                    ? MSHR_PHASE_PROBE_REQUEST
+                                    : MSHR_PHASE_MISS_READ_MEM_RECEIVE;
                         end
                         else
                             nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_REQUEST;
                     end
                 end
 
+                // --- FA fill probe (design doc §5.3) ---
+                // Runs between the fetch issue and the receive wait; every
+                // phase also latches the memory result on a serial match
+                // (level-armed, first-match-wins), so a probe stall can
+                // never lose the one-cycle memAccessResult pulse.
+                MSHR_PHASE_PROBE_REQUEST: begin
+                    if (!mshr[i].lineArrived && port.memAccessResult.valid &&
+                        mshr[i].memSerial == port.memAccessResult.serial) begin
+                        nextMSHR[i].line = port.memAccessResult.data;
+                        nextMSHR[i].newValid = TRUE;
+                        nextMSHR[i].lineArrived = TRUE;
+                    end
+                    port.mshrCacheReq[i] = TRUE;
+                    port.mshrCacheMuxIn[i].indexIn =
+                        HybSA_ToIndexPartFromFullAddr(mshr[i].newAddr);
+                    port.mshrCacheMuxIn[i].tagValidIn = FALSE;
+                    port.mshrCacheMuxIn[i].tagWE = FALSE;
+                    port.mshrCacheMuxIn[i].dataWE = FALSE;
+                    port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
+                    port.mshrCacheMuxIn[i].isProbeReq = TRUE;
+                    nextMSHR[i].phase = port.mshrCacheGrt[i] ?
+                        MSHR_PHASE_PROBE_RECEIVE_TAG : MSHR_PHASE_PROBE_REQUEST;
+                end
+
+                MSHR_PHASE_PROBE_RECEIVE_TAG: begin
+                    if (!mshr[i].lineArrived && port.memAccessResult.valid &&
+                        mshr[i].memSerial == port.memAccessResult.serial) begin
+                        nextMSHR[i].line = port.memAccessResult.data;
+                        nextMSHR[i].newValid = TRUE;
+                        nextMSHR[i].lineArrived = TRUE;
+                    end
+                    if (port.mshrVictimReadCollided[i]) begin
+                        nextMSHR[i].phase = MSHR_PHASE_PROBE_REQUEST;
+                    end
+                    else begin
+                        nextMSHR[i].probeMatchValid = FALSE;
+                        nextMSHR[i].probeMatchWay = '0;
+                        for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                            if (port.mshrCacheMuxTagOut[i].tagValidOut[w] &&
+                                port.mshrCacheMuxTagOut[i].tagDataOut[w] ==
+                                HybSA_ToTagPartFromFullAddr(mshr[i].newAddr)
+                            ) begin
+                                nextMSHR[i].probeMatchValid = TRUE;
+                                nextMSHR[i].probeMatchWay = DCacheWayPath'(w);
+                            end
+                        end
+                        nextMSHR[i].phase = MSHR_PHASE_PROBE_INVALIDATE;
+                    end
+                end
+
+                MSHR_PHASE_PROBE_INVALIDATE: begin
+                    if (!mshr[i].lineArrived && port.memAccessResult.valid &&
+                        mshr[i].memSerial == port.memAccessResult.serial) begin
+                        nextMSHR[i].line = port.memAccessResult.data;
+                        nextMSHR[i].newValid = TRUE;
+                        nextMSHR[i].lineArrived = TRUE;
+                    end
+                    // Unconditional write ACCESS (uniform port traffic for
+                    // every address and every region-N state); tagWE only
+                    // on a region-N match, and hard-killed here at the
+                    // source for SA indexes inside region W — a zero-
+                    // extended 13-bit compare must never be able to
+                    // invalidate a live 19-bit-tagged FA line.
+                    port.mshrCacheReq[i] = TRUE;
+                    port.mshrCacheMuxIn[i].indexIn =
+                        HybSA_ToIndexPartFromFullAddr(mshr[i].newAddr);
+                    /* verilator lint_off UNSIGNED */
+                    port.mshrCacheMuxIn[i].tagWE =
+                        mshr[i].probeMatchValid &&
+                        (32'(HybSA_ToIndexPartFromFullAddr(mshr[i].newAddr))
+                            >= DCACHE_FA_ROW_NUM);
+                    /* verilator lint_on UNSIGNED */
+                    port.mshrCacheMuxIn[i].tagValidIn = FALSE;
+                    port.mshrCacheMuxIn[i].tagDataIn = '0;
+                    port.mshrCacheMuxIn[i].dataWE = FALSE;
+                    port.mshrCacheMuxIn[i].dataWE_OnTagHit = FALSE;
+                    port.mshrCacheMuxIn[i].evictWay = mshr[i].probeMatchWay;
+                    port.mshrCacheMuxIn[i].isProbeInv = TRUE;
+                    if (port.mshrCacheGrt[i]) begin
+                        // The invalidated copy was clean by invariant
+                        // (region N is clean throughout FA mode), so
+                        // discarding it is safe in any order.
+                        if (mshr[i].lineArrived)
+                            nextMSHR[i].phase = mshr[i].isAllocatedByStore ?
+                                MSHR_PHASE_MISS_MERGE_STORE_DATA :
+                                MSHR_PHASE_MISS_WRITE_CACHE_REQUEST;
+                        else
+                            nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_RECEIVE;
+                    end
+                    else begin
+                        nextMSHR[i].phase = MSHR_PHASE_PROBE_INVALIDATE;
+                    end
+                end
+
                 MSHR_PHASE_MISS_READ_MEM_RECEIVE: begin
-                    if (!(port.memAccessResult.valid &&
+                    if (!mshr[i].lineArrived &&
+                        !(port.memAccessResult.valid &&
                           mshr[i].memSerial == port.memAccessResult.serial))
                         nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_RECEIVE;
                     else begin
-                        nextMSHR[i].line = port.memAccessResult.data;
+                        // Either the line arrives this cycle, or it was
+                        // already captured during the probe phases.
+                        if (!mshr[i].lineArrived) begin
+                            nextMSHR[i].line = port.memAccessResult.data;
+                            nextMSHR[i].lineArrived = TRUE;
+                        end
                         nextMSHR[i].newValid = TRUE;
                         if (mshr[i].isAllocatedByStore)
                             nextMSHR[i].phase = MSHR_PHASE_MISS_MERGE_STORE_DATA;
@@ -2518,6 +2693,8 @@ module HybDCache(
             hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].evictWay = '0;
             hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isVictimEviction = FALSE;
             hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isFlushReq = FALSE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isProbeReq = FALSE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isProbeInv = FALSE;
         end
 
         // --- Load hit detection (MemoryTagAccessStage) ---
@@ -2559,6 +2736,8 @@ module HybDCache(
             hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].evictWay = '0;
             hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isVictimEviction = FALSE;
             hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isFlushReq = FALSE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isProbeReq = FALSE;
+            hybPort.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isProbeInv = FALSE;
 
             lsu.dcWriteReqAck = hybPort.lsuCacheGrt[(i+DCACHE_LSU_WRITE_PORT_BEGIN)];
         end

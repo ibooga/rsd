@@ -143,6 +143,7 @@ HYB_TESTS = \
 	test-FAMissStress \
 	test-RegionBoundary \
 	test-FenceInFA \
+	test-PreserveRegionN \
 
 ifneq (,$(findstring RSD_USE_HYB_DCACHE,$(RSD_SRC_CFG)))
 test-hyb: $(HYB_TESTS)
@@ -182,6 +183,8 @@ test-RegionBoundary:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/RegionBoundary
 test-FenceInFA:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/FenceInFA
+test-PreserveRegionN:
+	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/PreserveRegionN
 
 test-RV32I-ControlTransfer:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/Asm/ControlTransfer

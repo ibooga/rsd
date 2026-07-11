@@ -1160,6 +1160,8 @@ module DCache(
             port.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].evictWay = '0;
             port.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isVictimEviction = FALSE;
             port.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isFlushReq = FALSE;
+            port.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isProbeReq = FALSE;
+            port.lsuMuxIn[(i+DCACHE_LSU_READ_PORT_BEGIN)].isProbeInv = FALSE;
         end
 
         // --- In the tag access stage (MemoryTagAccessStage)
@@ -1213,6 +1215,8 @@ module DCache(
             port.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].evictWay = '0;
             port.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isVictimEviction = FALSE;
             port.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isFlushReq = FALSE;
+            port.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isProbeReq = FALSE;
+            port.lsuMuxIn[(i+DCACHE_LSU_WRITE_PORT_BEGIN)].isProbeInv = FALSE;
 
             lsu.dcWriteReqAck = port.lsuCacheGrt[(i+DCACHE_LSU_WRITE_PORT_BEGIN)];
         end
@@ -1574,6 +1578,8 @@ module DCacheMissHandler(
             port.mshrCacheMuxIn[i].evictWay = mshr[i].evictWay;
             port.mshrCacheMuxIn[i].isVictimEviction = FALSE;
             port.mshrCacheMuxIn[i].isFlushReq = FALSE;
+            port.mshrCacheMuxIn[i].isProbeReq = FALSE;
+            port.mshrCacheMuxIn[i].isProbeInv = FALSE;
 
             // Memory request signals
             port.mshrMemReq[i] = FALSE;
