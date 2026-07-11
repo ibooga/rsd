@@ -142,6 +142,7 @@ HYB_TESTS = \
 	test-FibonacciFA_Steady \
 	test-FAMissStress \
 	test-RegionBoundary \
+	test-FenceInFA \
 
 ifneq (,$(findstring RSD_USE_HYB_DCACHE,$(RSD_SRC_CFG)))
 test-hyb: $(HYB_TESTS)
@@ -159,6 +160,7 @@ FA_TESTS = \
 	test-FibonacciFA_Steady \
 	test-FAMissStress \
 	test-RegionBoundary \
+	test-FenceInFA \
 
 ifneq (,$(findstring RSD_USE_FA_DCACHE,$(RSD_SRC_CFG)))
 test-fa: $(FA_TESTS)
@@ -178,6 +180,8 @@ test-FAMissStress:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/FAMissStress
 test-RegionBoundary:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/RegionBoundary
+test-FenceInFA:
+	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/FenceInFA
 
 test-RV32I-ControlTransfer:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/Asm/ControlTransfer

@@ -147,6 +147,16 @@ input
     logic dcFlushReq;
     logic flushComplete;
     logic mshrFlushComplete;
+    // Flush kind for the walker (FULL / TO_FA / TO_SA), derived by the
+    // top module from dcFlushIsFenceI and the switch direction.
+    DCacheFlushKind flushKind;
+    // Mode switch in its post-flush tail (dcFlushComplete seen, activeFA
+    // not yet swapped): the arbiter keeps LSU requests blocked through
+    // this window — under Phase-2 keep-valid semantics a store granted
+    // here could tag-hit and dirty an already-walked region-N line,
+    // which a later FA probe would discard without writeback
+    // (HybDCache_TwoRegion_Design.md §5.2 switch-window closure).
+    logic switchTailActive;
 
     // =========================================================================
     // Modports
@@ -189,7 +199,7 @@ input
     input
         clk, rst,
         activeFA,
-        lsuCacheReq, mshrCacheReq, dcFlushing,
+        lsuCacheReq, mshrCacheReq, dcFlushing, switchTailActive,
         pendingSearchActive, searchPortBusy,
         lsuMuxIn, mshrCacheMuxIn,   // for the same-index interlock
     output
@@ -247,7 +257,7 @@ input
         memAccessResult, memAccessResponse,
         mshrCanBeInvalidDirect, isAllocatedByStore, isUncachable,
         storedLineData, storedLineByteWE,
-        dcFlushing,
+        dcFlushing, flushKind,
 `ifdef RSD_HYB_DCACHE_COMPILE
         globalLRU_EvictEntry, faVictimReserveEntry,
 `endif

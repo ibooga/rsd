@@ -717,7 +717,7 @@ module HybDCacheArbiter(HybDCacheIF.HybDCacheArbiter port);
                 anyMshrCacheReq = TRUE;
 
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
-            if (port.dcFlushing) begin
+            if (port.dcFlushing || port.switchTailActive) begin
                 req[r] = FALSE;
             end
             else if (port.activeFA &&
@@ -1253,7 +1253,15 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             port.dataArrayDataIn[p]    = muxInReg[p].dataDataIn;
             port.dataArrayDirtyIn[p]   = muxInReg[p].dataDirtyIn;
-            port.dataArrayWriteWay[p]  = muxInReg[p].tagWE ? muxInReg[p].evictWay : repHitWay[p];
+            // Write-way steering: flush writes always land on the walked
+            // way (evictWay = flushWay), independent of tagWE. Without the
+            // isFlushReq term, a tagWE=0 flush write (Phase 2's
+            // FLUSH_DIRTY_CLEAR) would steer to repHitWay — the bogus
+            // tag-compare result against the walker's tagDataIn=0 — and
+            // clear the wrong way's dirty bit (design doc §5.2).
+            port.dataArrayWriteWay[p]  =
+                (muxInReg[p].tagWE || muxInReg[p].isFlushReq)
+                    ? muxInReg[p].evictWay : repHitWay[p];
             // Flush: always read from evictWay (=flushWay) since the
             // all-ways flush iterates flushWay in both SA and FA modes.
             // FA victim eviction: use MSHR's saved evictWay directly
@@ -1965,7 +1973,16 @@ module HybDCacheMissHandler(
                     end
                     // Check specific flushWay (all-ways iteration)
                     else if (port.mshrCacheMuxTagOut[i].tagValidOut[mshr[i].flushWay]) begin
-                        if (port.activeFA)
+                        // Address format follows the REGION, not just the
+                        // mode: region-N rows hold SA-format tags by
+                        // construction, so an FA-mode FULL walk must
+                        // rebuild their addresses with the SA layout —
+                        // HybFA_BuildFullAddr drops the row and would
+                        // misread the zero-extended SA tag as a line
+                        // address (design doc §5.1).
+                        /* verilator lint_off UNSIGNED */
+                        if (port.activeFA &&
+                            32'(mshr[i].flushIndex) < DCACHE_FA_ROW_NUM)
                             nextMSHR[i].victimAddr =
                                 HybFA_BuildFullAddr(
                                     mshr[i].flushIndex,
@@ -1975,6 +1992,7 @@ module HybDCacheMissHandler(
                                 HybSA_BuildFullAddr(
                                     mshr[i].flushIndex,
                                     port.mshrCacheMuxTagOut[i].tagDataOut[mshr[i].flushWay]);
+                        /* verilator lint_on UNSIGNED */
                         nextMSHR[i].victimValid = TRUE;
                         nextMSHR[i].phase = MSHR_PHASE_FLUSH_VICTIM_RECEIVE_DATA;
                     end
@@ -2041,13 +2059,20 @@ module HybDCacheMissHandler(
                 end
 
                 MSHR_PHASE_FLUSH_CHECK: begin
-                    // Always iterate all ways × all rows for complete flush.
-                    // This ensures all valid bits are cleared during mode
-                    // switches (SA flush with way-0-only would leave stale
-                    // entries in ways 1-7 visible to FA mode).
+                    // Iterate all ways × the kind's row range. FULL and
+                    // TO_FA walk every row (all valid bits from the old
+                    // mode must be visited); TO_SA walks only the FA rows
+                    // — FA contents live exclusively in region W, so the
+                    // FA->SA switch flush is an 8-row walk (design doc
+                    // §5.1/§5.2).
                     if (mshr[i].flushWay == DCACHE_WAY_NUM - 1) begin
                         nextMSHR[i].flushWay = '0;
-                        if (&(mshr[i].flushIndex)) begin
+                        /* verilator lint_off UNSIGNED */
+                        if ((port.flushKind == DC_FLUSH_TO_SA)
+                                ? (32'(mshr[i].flushIndex) >= DCACHE_FA_ROW_NUM - 1)
+                                : (&(mshr[i].flushIndex))
+                        ) begin
+                        /* verilator lint_on UNSIGNED */
                             nextMSHR[i].flushIndex = '0;
                             mshrFlushComplete[i] = TRUE;
                         end
@@ -2279,6 +2304,30 @@ module HybDCacheMissHandler(
             );
         end
     endgenerate
+
+    // FENCE.I-in-FA loaded-gun guard (design doc §5.1): an FA-mode walk
+    // must never find a valid DIRTY line at a region-N row. Region-N
+    // lines are guaranteed clean throughout FA mode (eager writeback at
+    // the SA->FA switch; nothing dirties them in FA mode) — if this
+    // fires, that invariant is broken and the walk would otherwise write
+    // the line back via an address rebuilt from an SA-format tag.
+    always_ff @(posedge port.clk) begin
+        if (!port.rst && port.activeFA) begin
+            for (int i = 0; i < MSHR_NUM; i++) begin
+                /* verilator lint_off UNSIGNED */
+                if (mshr[i].phase == MSHR_PHASE_FLUSH_VICTIM_RECEIVE_DATA &&
+                    !port.mshrVictimReadCollided[i] &&
+                    32'(mshr[i].flushIndex) >= DCACHE_FA_ROW_NUM &&
+                    mshr[i].victimValid &&
+                    port.mshrCacheMuxDataOut[i].dataDirtyOut
+                ) begin
+                    $error("HybDCacheMissHandler: FA-mode walk found a valid dirty region-N line (row %0d way %0d) — clean-region-N invariant broken",
+                        mshr[i].flushIndex, mshr[i].flushWay);
+                end
+                /* verilator lint_on UNSIGNED */
+            end
+        end
+    end
 `endif
 
 endmodule : HybDCacheMissHandler
@@ -2326,6 +2375,21 @@ module HybDCache(
     // Internal interface for shared arrays
     HybDCacheIF hybPort(lsu.clk, lsu.rst, lsu.rstStart);
     assign hybPort.activeFA = activeFA;
+
+    // Flush kind for the walker: FENCE.I always runs the FULL
+    // writeback+invalidate walk; mode switches use the direction-specific
+    // kinds. Pure-FA: mode switching is inert, every flush is FULL.
+    assign hybPort.flushKind =
+        (HYB_PURE_FA || cacheSystem.dcFlushIsFenceI) ? DC_FLUSH_FULL
+                                                     : (pendingFA ? DC_FLUSH_TO_FA
+                                                                  : DC_FLUSH_TO_SA);
+
+    // Switch tail (post-flush, pre-swap): keep LSU blocked until activeFA
+    // has actually flipped. NOT asserted during HYB_FLUSH_WAIT — in-flight
+    // MSHR misses must drain (their loads need to replay) before the
+    // flush can be acked, so blocking there would deadlock.
+    assign hybPort.switchTailActive =
+        (switchPhase == HYB_FLUSH_ACTIVE) || (switchPhase == HYB_SWAP);
 
     // Shared array
     HybDCacheArray array(hybPort);

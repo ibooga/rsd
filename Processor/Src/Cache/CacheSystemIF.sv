@@ -30,6 +30,10 @@ interface CacheSystemIF( input logic clk, rst );
     logic dcFlushComplete;
     logic dcFlushReq;
     logic flushComplete;
+    // TRUE while the in-flight flush was triggered by FENCE.I (as opposed
+    // to a mode switch); the DCache derives its flush kind from this
+    // (HybDCache_TwoRegion_Design.md §5.2).
+    logic dcFlushIsFenceI;
 
     // Cache mode control from CSR
     logic dcacheFA_Mode;
@@ -67,6 +71,7 @@ interface CacheSystemIF( input logic clk, rst );
         flushComplete,
         dcacheFA_Mode,
         dcacheFA_ModeChanged,
+        dcFlushIsFenceI,
     output
         dcMemAccessReq,
         dcFlushReqAck,
@@ -98,7 +103,8 @@ interface CacheSystemIF( input logic clk, rst );
     output
         icFlushReq,
         dcFlushReq,
-        flushComplete
+        flushComplete,
+        dcFlushIsFenceI
     );
     
 endinterface : CacheSystemIF

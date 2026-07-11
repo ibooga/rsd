@@ -119,9 +119,17 @@ module CacheFlushManager(
         cacheSystem.icFlushReq = icFlushReq;
         cacheSystem.dcFlushReq = dcFlushReq;
         cacheSystem.flushComplete = cacheFlushComplete;
+        // Flush kind for the DCache walker (FULL vs mode-switch).
+        cacheSystem.dcFlushIsFenceI = regTriggeredByFenceI;
 
-        // to MemExecStage, ReplayQUeue
+        // to ReplayQueue: ANY completion (also the retry kick that
+        // releases a fence parked behind a foreign flush — see the IF).
         port.cacheFlushComplete = cacheFlushComplete;
+        // to MemExecStage — kind-aware: a FENCE.I may only complete on a
+        // FENCE.I-triggered flush; completing on a mode-switch flush
+        // would consume a switch walk as if it were the FULL walk
+        // (HybDCache_TwoRegion_Design.md §5.2).
+        port.fenceFlushComplete = cacheFlushComplete && regTriggeredByFenceI;
     end
 
     // Cache flush state

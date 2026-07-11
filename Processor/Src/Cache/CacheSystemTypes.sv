@@ -169,6 +169,18 @@ package CacheSystemTypes;
     typedef logic [MSHR_NUM_BIT_WIDTH-1:0] MSHR_IndexPath;
     typedef logic [MSHR_NUM_BIT_WIDTH:0] MSHR_CountPath;
 
+    // Flush kinds (HybDCache_TwoRegion_Design.md §5.2). FENCE.I always
+    // performs the FULL writeback+invalidate walk; mode switches use the
+    // direction-specific kinds (TO_SA walks only the FA rows; TO_FA is
+    // the full range and, once preservation is enabled, keeps region-N
+    // lines valid).
+    typedef enum logic [1:0]
+    {
+        DC_FLUSH_FULL  = 0,
+        DC_FLUSH_TO_FA = 1,
+        DC_FLUSH_TO_SA = 2
+    } DCacheFlushKind;
+
     typedef enum logic [4:0]
     {
         MSHR_PHASE_INVALID = 0,                   // This entry is invalid

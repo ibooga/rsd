@@ -145,8 +145,10 @@ module MemoryExecutionStage(
         cacheFlushReq = FALSE;
         if (pipeReg[0].valid && (memOpInfo[0].opType == MEM_MOP_TYPE_FENCE) && memOpInfo[0].isFenceI) begin
             cacheFlushReq = TRUE;
-            if (!cacheFlush.cacheFlushComplete) begin
-                // FENCE.I must be replayed after cache flush is completed.
+            if (!cacheFlush.fenceFlushComplete) begin
+                // FENCE.I must be replayed after ITS OWN (FENCE.I-kind)
+                // cache flush is completed — a mode-switch flush's
+                // completion must not complete the fence.
                 regValid[0] = FALSE;
             end
         end
