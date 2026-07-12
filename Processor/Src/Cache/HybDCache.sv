@@ -554,6 +554,102 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         end
     end
 
+`ifdef RSD_HYB_DCACHE_TRACE
+    // =====================================================================
+    // Cache-state trace (simulation only, +define+RSD_HYB_DCACHE_TRACE):
+    //  - every logical tag write prints as a state delta (fill or
+    //    invalidate) with its reconstructed line address;
+    //  - a full dump of all valid entries prints at every mode switch
+    //    (right after the swap — showing exactly what survived) and at
+    //    the end of simulation.
+    // A simulation shadow of {valid, tag, format} per (row, way) mirrors
+    // the logical writes, so the dump needs no hierarchical SRAM access.
+    // =====================================================================
+    logic         trValid[DCACHE_INDEX_NUM][DCACHE_WAY_NUM];
+    DCacheTagPath trTag[DCACHE_INDEX_NUM][DCACHE_WAY_NUM];
+    logic         trIsFA[DCACHE_INDEX_NUM][DCACHE_WAY_NUM];
+    longint       trCycle;
+    logic         trPrevActiveFA;
+
+    function automatic PhyAddrPath TraceEntryAddr(
+        input int r, input int w);
+        return trIsFA[r][w]
+            ? HybFA_BuildFullAddr(DCacheIndexPath'(r), trTag[r][w])
+            : HybSA_BuildFullAddr(DCacheIndexPath'(r), trTag[r][w]);
+    endfunction
+
+    task automatic TraceDumpState(input string reason);
+        int n;
+        n = 0;
+        $display("[DC-DUMP %6d] ==== cache state: %s ====", trCycle, reason);
+        for (int r = 0; r < DCACHE_INDEX_NUM; r++) begin
+            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                if (trValid[r][w]) begin
+                    $display("[DC-DUMP %6d]   row %2d way %0d  addr=%08x  (%s, region %s)",
+                        trCycle, r, w, TraceEntryAddr(r, w),
+                        trIsFA[r][w] ? "FA line" : "SA line",
+                        (r < DCACHE_FA_ROW_NUM) ? "W" : "N");
+                    n++;
+                end
+            end
+        end
+        $display("[DC-DUMP %6d] ==== %0d valid lines ====", trCycle, n);
+    endtask
+
+    initial begin
+        for (int r = 0; r < DCACHE_INDEX_NUM; r++)
+            for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                trValid[r][w] = 1'b0;
+                trTag[r][w] = '0;
+                trIsFA[r][w] = 1'b0;
+            end
+    end
+
+    always_ff @(posedge port.clk) begin
+        if (port.rst) begin
+            trCycle <= 0;
+            trPrevActiveFA <= port.activeFA;
+        end
+        else begin
+            trCycle <= trCycle + 1;
+            trPrevActiveFA <= port.activeFA;
+
+            // State deltas: every logical tag write.
+            for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
+                for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                    if (tagArrayWE[w][p]) begin
+                        automatic int r = int'(tagArrayIndex[p]);
+                        automatic logic isFA =
+                            port.activeFA && tagIndexIsRegionW[p];
+                        if (tagArrayIn[p].valid)
+                            $display("[DC-TAG  %6d] FILL       row %2d way %0d  addr=%08x  (%s)",
+                                trCycle, r, w,
+                                isFA ? HybFA_BuildFullAddr(tagArrayIndex[p], tagArrayIn[p].tag)
+                                     : HybSA_BuildFullAddr(tagArrayIndex[p], tagArrayIn[p].tag),
+                                isFA ? "FA line" : "SA line");
+                        else if (trValid[r][w])
+                            $display("[DC-TAG  %6d] INVALIDATE row %2d way %0d  addr=%08x  (was %s)",
+                                trCycle, r, w, TraceEntryAddr(r, w),
+                                trIsFA[r][w] ? "FA line" : "SA line");
+                        trValid[r][w] <= tagArrayIn[p].valid;
+                        trTag[r][w] <= tagArrayIn[p].tag;
+                        trIsFA[r][w] <= isFA;
+                    end
+                end
+            end
+
+            // Full dump right after every mode swap: what survived.
+            if (port.activeFA != trPrevActiveFA)
+                TraceDumpState(port.activeFA ? "switched SA -> FA"
+                                             : "switched FA -> SA");
+        end
+    end
+
+    final begin
+        TraceDumpState("end of simulation");
+    end
+`endif
+
 `ifndef RSD_SYNTHESIS
     // Two-region invariants (design doc §4.1):
     //  - a region-N write must carry a zero-extended SA tag (upper bits
@@ -596,7 +692,7 @@ endmodule : HybDCacheArray
 
 module HybCacheController(HybDCacheIF.HybDCacheController port);
     DCachePhase regPhase, nextPhase;
-    logic dcFlushReqAck, dcFlushComplete, mshrBusy, loadStoreBusy;
+    logic dcFlushReqAck, dcFlushComplete, mshrBusy, storeBusy;
 
     always_ff @(posedge port.clk) begin
         if (port.rst) regPhase <= DCACHE_PHASE_NORMAL;
@@ -608,16 +704,28 @@ module HybCacheController(HybDCacheIF.HybDCacheController port);
         dcFlushReqAck = FALSE;
         dcFlushComplete = FALSE;
         mshrBusy = FALSE;
-        loadStoreBusy = FALSE;
+        storeBusy = FALSE;
 
         case (regPhase)
         default: nextPhase = DCACHE_PHASE_NORMAL;
         DCACHE_PHASE_NORMAL: begin
             for (int i = 0; i < MSHR_NUM; i++)
                 if (port.mshrPhase[i] != MSHR_PHASE_INVALID) mshrBusy = TRUE;
-            for (int i = 0; i < DCACHE_LSU_PORT_NUM; i++)
-                if (port.lsuCacheGrtReg[i] || port.lsuCacheGrt[i]) loadStoreBusy = TRUE;
-            dcFlushReqAck = !mshrBusy;
+            // Committed stores must execute in the mode they were issued
+            // under: a store draining from the store queue AFTER a mode
+            // switch would run with the other controller's semantics
+            // (found by the RSD_HYB_DCACHE_TRACE facility — an FA-issued
+            // store executed as an SA store after the swap). The store
+            // queue's pending stores re-request every cycle, so gating
+            // the ack on write-port activity holds the flush until they
+            // drain — in their own mode, probing region N as usual.
+            // Loads deliberately do NOT gate the ack (they are
+            // mode-agnostic and replayable; gating on them would let a
+            // load-heavy stream starve the switch).
+            for (int i = DCACHE_LSU_READ_PORT_NUM; i < DCACHE_LSU_PORT_NUM; i++)
+                if (port.lsuCacheReq[i] || port.lsuCacheGrt[i] ||
+                    port.lsuCacheGrtReg[i]) storeBusy = TRUE;
+            dcFlushReqAck = !mshrBusy && !storeBusy;
             if (port.dcFlushReq && dcFlushReqAck)
                 nextPhase = DCACHE_PHASE_FLUSH_PROCESSING;
         end
@@ -1655,6 +1763,13 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     //   miss allocation (!tagHit && !mshrConflict — proceeds to MSHR)
     //   replay pass     (!tagHit && mshrConflict — blocked/invalid/guarded)
     // =========================================================================
+`ifdef RSD_HYB_DCACHE_TRACE
+    longint traceCycle;
+    always_ff @(posedge port.clk) begin
+        if (port.rst) traceCycle <= 0;
+        else          traceCycle <= traceCycle + 1;
+    end
+`endif
     DataPath statServedLoadHit, statServedStoreHit;
     DataPath statLoadMissAlloc, statStoreMissAlloc;
     DataPath statLoadReplayPass, statStoreReplayPass;
@@ -1708,6 +1823,23 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                 if (portInRegGrantTagStg[p] && portInRegTagStg[p] < DCACHE_LSU_PORT_NUM) begin
                     r = portInRegTagStg[p];
+`ifdef RSD_HYB_DCACHE_TRACE
+                    // Request stream: every granted LSU pass, at the
+                    // point its outcome is decided. Replayed accesses
+                    // re-appear until served — that is the processor
+                    // genuinely re-requesting.
+                    $display("[DC-REQ  %6d] %s addr=%08x %s %s",
+                        traceCycle,
+                        (r < DCACHE_LSU_READ_PORT_NUM) ? "LOAD " : "STORE",
+                        port.activeFA
+                            ? HybFA_BuildFullAddr(muxInReg[p].indexIn,
+                                                  muxInReg[p].tagDataIn)
+                            : HybSA_BuildFullAddr(muxInReg[p].indexIn,
+                                                  muxInReg[p].tagDataIn),
+                        port.activeFA ? "FA" : "SA",
+                        muxTagOut[r].tagHit ? "HIT" :
+                        muxTagOut[r].mshrConflict ? "REPLAY" : "MISS->MSHR");
+`endif
                     if (muxTagOut[r].tagHit) begin
                         if (r < DCACHE_LSU_READ_PORT_NUM) dLoadHit++;
                         else dStoreHit++;

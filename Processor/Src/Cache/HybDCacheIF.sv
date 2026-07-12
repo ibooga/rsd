@@ -167,7 +167,7 @@ input
     input
         clk, rst,
         dcFlushReq, flushComplete,
-        mshrPhase, lsuCacheGrt, lsuCacheGrtReg, mshrFlushComplete,
+        mshrPhase, lsuCacheReq, lsuCacheGrt, lsuCacheGrtReg, mshrFlushComplete,
     output
         dcFlushReqAck, dcFlushComplete, dcFlushing
     );

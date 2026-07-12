@@ -16,6 +16,7 @@ RSD_SRC_CFG = \
 # BEFORE the blank line above (with a trailing backslash):
 #	+define+RSD_USE_HYB_DCACHE
 #	+define+RSD_USE_FA_DCACHE
+#	+define+RSD_HYB_DCACHE_TRACE   (cache-state + request-stream trace prints)
 #	+define+FADCACHE_DEBUG_SEARCH
 #	+define+RSD_MARCH_UNIFIED_LDST_MEM_PIPE
 #	+define+RSD_MARCH_UNIFIED_MULDIV_MEM_PIPE
