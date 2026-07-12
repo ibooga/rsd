@@ -578,25 +578,47 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             : HybSA_BuildFullAddr(DCacheIndexPath'(r), trTag[r][w]);
     endfunction
 
+    // Full-grid dump: every row x way, one line per row, so empty slots
+    // (e.g. all of region W right after a mode switch) are visible as
+    // structure rather than simply absent. Cell format: <addr><S|F> for
+    // a valid SA/FA line, --------- for an invalid slot.
     task automatic TraceDumpState(input string reason);
+        string ln;
         int n;
         n = 0;
         $display("[DC-DUMP %6d] ==== cache state: %s ====", trCycle, reason);
+        ln = $sformatf("[DC-DUMP %6d]          ", trCycle);
+        for (int w = 0; w < DCACHE_WAY_NUM; w++)
+            ln = {ln, $sformatf("  way %0d   ", w)};
+        $display("%s", ln);
         for (int r = 0; r < DCACHE_INDEX_NUM; r++) begin
+            ln = $sformatf("[DC-DUMP %6d] row %2d %s:", trCycle, r,
+                           (r < DCACHE_FA_ROW_NUM) ? "W" : "N");
             for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
                 if (trValid[r][w]) begin
-                    $display("[DC-DUMP %6d]   row %2d way %0d  addr=%08x  (%s, region %s)",
-                        trCycle, r, w, TraceEntryAddr(r, w),
-                        trIsFA[r][w] ? "FA line" : "SA line",
-                        (r < DCACHE_FA_ROW_NUM) ? "W" : "N");
+                    ln = {ln, $sformatf(" %08x%s", TraceEntryAddr(r, w),
+                                        trIsFA[r][w] ? "F" : "S")};
                     n++;
                 end
+                else begin
+                    ln = {ln, " ---------"};
+                end
             end
+            $display("%s", ln);
         end
-        $display("[DC-DUMP %6d] ==== %0d valid lines ====", trCycle, n);
+        $display("[DC-DUMP %6d] ==== %0d valid lines (S = SA line, F = FA line) ====",
+                 trCycle, n);
     endtask
 
+    // Periodic dumps: +DC_DUMP_INTERVAL=<cycles> at RUNTIME (no rebuild)
+    // adds a full dump every N cycles on top of the mode-switch and
+    // end-of-simulation dumps. Example:
+    //   VMain_Zynq_Wrapper TEST_CODE=... +DC_DUMP_INTERVAL=1000
+    longint trDumpInterval;
+
     initial begin
+        if (!$value$plusargs("DC_DUMP_INTERVAL=%d", trDumpInterval))
+            trDumpInterval = 0;
         for (int r = 0; r < DCACHE_INDEX_NUM; r++)
             for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
                 trValid[r][w] = 1'b0;
@@ -642,6 +664,11 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             if (port.activeFA != trPrevActiveFA)
                 TraceDumpState(port.activeFA ? "switched SA -> FA"
                                              : "switched FA -> SA");
+
+            // Periodic dump (runtime plusarg; 0 = disabled).
+            if (trDumpInterval > 0 &&
+                (trCycle % trDumpInterval) == trDumpInterval - 1)
+                TraceDumpState("periodic");
         end
     end
 
