@@ -144,6 +144,7 @@ HYB_TESTS = \
 	test-RegionBoundary \
 	test-FenceInFA \
 	test-PreserveRegionN \
+	test-RegionRoundTrip \
 
 ifneq (,$(findstring RSD_USE_HYB_DCACHE,$(RSD_SRC_CFG)))
 test-hyb: $(HYB_TESTS)
@@ -185,6 +186,8 @@ test-FenceInFA:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/FenceInFA
 test-PreserveRegionN:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/PreserveRegionN
+test-RegionRoundTrip:
+	$(RUN_TEST_OMIT_MSG) Verification/TestCode/C/RegionRoundTrip
 
 test-RV32I-ControlTransfer:
 	$(RUN_TEST_OMIT_MSG) Verification/TestCode/Asm/ControlTransfer
