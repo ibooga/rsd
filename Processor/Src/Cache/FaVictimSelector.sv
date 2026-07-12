@@ -198,36 +198,38 @@ module FaVictimSelector #(
         proposedVictim = anyInvalidFree ? invalidFirstPick : policyPick;
     end
 
-    // Port 0 takes proposedVictim; port 1 must also exclude port 0's pick.
-    logic [ENTRY_WIDTH-1:0] secondVictim;
+    // N-port reservation: each port's pick excludes the reserved mask
+    // plus every LOWER-numbered requesting port's pick, so any set of
+    // same-cycle reserves receives pairwise-distinct entries. (The
+    // original two-port special case left ports >= 2 UNDRIVEN — MSHR
+    // slots 2+ captured garbage victims at MSHR_NUM > 2; found by the
+    // configuration matrix at hyb-mshr4.)
     always_comb begin
         automatic logic [ENTRY_NUM-1:0] ex;
-        automatic logic [ENTRY_WIDTH-1:0] inv2;
-        automatic logic anyInv2;
+        automatic logic [ENTRY_WIDTH-1:0] pick, inv;
+        automatic logic anyInv;
         ex = reservedMask;
-        ex[proposedVictim] = 1'b1;
-        anyInv2 = 1'b0;
-        inv2 = '0;
-        for (int e = ENTRY_NUM - 1; e >= 0; e--) begin
-            if (!entryValidBitmap[e] && !ex[e]) begin
-                anyInv2 = 1'b1;
-                inv2 = ENTRY_WIDTH'(e);
+        for (int p = 0; p < RESERVE_PORT_NUM; p++) begin
+            // Invalid-first among entries not excluded so far.
+            anyInv = 1'b0;
+            inv = '0;
+            for (int e = ENTRY_NUM - 1; e >= 0; e--) begin
+                if (!entryValidBitmap[e] && !ex[e]) begin
+                    anyInv = 1'b1;
+                    inv = ENTRY_WIDTH'(e);
+                end
             end
-        end
-        if (anyInv2)
-            secondVictim = inv2;
-        else if (POLICY_RANDOM != 0)
-            secondVictim = SelectFrom(ENTRY_WIDTH'((int'(randomBase) + 1) % ENTRY_NUM), ex);
-        else
-            secondVictim = SelectFrom(plruVictim, ex);
-    end
+            if (anyInv)
+                pick = inv;
+            else if (POLICY_RANDOM != 0)
+                pick = SelectFrom(ENTRY_WIDTH'((int'(randomBase) + p) % ENTRY_NUM), ex);
+            else
+                pick = SelectFrom(plruVictim, ex);
 
-    always_comb begin
-        reserveGrant[0] = reserveReq[0];
-        reserveEntry[0] = proposedVictim;
-        if (RESERVE_PORT_NUM > 1) begin
-            reserveGrant[1] = reserveReq[1];
-            reserveEntry[1] = reserveReq[0] ? secondVictim : proposedVictim;
+            reserveGrant[p] = reserveReq[p];
+            reserveEntry[p] = pick;
+            if (reserveReq[p])
+                ex[pick] = 1'b1;   // later ports exclude this pick
         end
     end
 

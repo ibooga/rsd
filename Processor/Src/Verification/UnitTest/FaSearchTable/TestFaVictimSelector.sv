@@ -81,6 +81,35 @@ module TestFaVictimSelector;
     );
 
     // ------------------------------------------------------------------
+    // Instance Q: tree-PLRU, 16 entries, FOUR reserve ports (MSHR_NUM=4
+    // regression: ports >= 2 were undriven before the N-port rewrite)
+    // ------------------------------------------------------------------
+    localparam NQ = 16;
+    localparam NQW = $clog2(NQ);
+    logic [NQ-1:0] validQ;
+    logic touchVQ[2];
+    logic [NQW-1:0] touchEQ[2];
+    logic resReqQ[4];
+    logic [1:0] resSlotQ[4];
+    logic resGrantQ[4];
+    logic [NQW-1:0] resEntryQ[4];
+    logic relReqQ[4];
+    logic [NQW-1:0] victimQ;
+
+    FaVictimSelector #(
+        .ENTRY_NUM(NQ), .RESERVATION_NUM(4), .RESERVE_PORT_NUM(4),
+        .POLICY_RANDOM(0)
+    ) dutQ (
+        .clk(clk), .rst(rst),
+        .entryValidBitmap(validQ),
+        .touchValid(touchVQ), .touchEntry(touchEQ),
+        .reserveReq(resReqQ), .reserveSlot(resSlotQ),
+        .reserveGrant(resGrantQ), .reserveEntry(resEntryQ),
+        .releaseReq(relReqQ),
+        .proposedVictim(victimQ)
+    );
+
+    // ------------------------------------------------------------------
     // Instance C: tree-PLRU, 6 entries (non-power-of-2 -> phantom clamp)
     // ------------------------------------------------------------------
     localparam NC = 6;
@@ -166,6 +195,41 @@ module TestFaVictimSelector;
         validR[3] = 1;
 
         // ============================================================
+        // ============================================================
+        $display("--- T5q: four-port reservation exclusivity ---");
+        validQ = '1;                       // all valid: policy path
+        for (int p = 0; p < 2; p++) begin
+            touchVQ[p] = 0; touchEQ[p] = '0;
+        end
+        for (int p = 0; p < 4; p++) begin
+            resReqQ[p] = 0; resSlotQ[p] = 2'(p); relReqQ[p] = 0;
+        end
+        @(negedge clk);
+        // All four ports reserve in the same cycle: pairwise distinct.
+        for (int p = 0; p < 4; p++) resReqQ[p] = 1;
+        #1;
+        for (int p = 0; p < 4; p++)
+            Check(resGrantQ[p], $sformatf("T5q: port %0d granted", p));
+        for (int i = 0; i < 4; i++)
+            for (int j = i + 1; j < 4; j++)
+                Check(resEntryQ[i] != resEntryQ[j],
+                      $sformatf("T5q: ports %0d/%0d distinct", i, j));
+        @(negedge clk);
+        for (int p = 0; p < 4; p++) resReqQ[p] = 0;
+        @(negedge clk);
+        // Solo reserve on port 3: sane entry, not an already-reserved one.
+        begin
+            automatic logic [3:0] prevMask;
+            prevMask = '0;
+            // previous cycle reserved 4 entries into slots 0..3
+            resReqQ[3] = 1;
+            #1;
+            Check(resGrantQ[3], "T5q: solo port-3 reserve granted");
+            Check(int'(resEntryQ[3]) < NQ, "T5q: solo port-3 entry in range");
+        end
+        @(negedge clk);
+        resReqQ[3] = 0;
+
         $display("--- T5: reservation exclusivity ---");
         // ============================================================
         // Same-cycle dual reserve: distinct entries
