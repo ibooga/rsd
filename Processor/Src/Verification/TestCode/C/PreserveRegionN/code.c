@@ -58,6 +58,24 @@ static inline volatile unsigned int* line(int tag, int set) {
     return &buf[(tag * TAG_STRIDE + (SET_LO + set) * SET_STRIDE) / 4];
 }
 
+// Reads 12 lines: 8 from tagA (sets 16..23) + 4 from tagB (sets 16..19).
+// noinline: BOTH timed measurements execute this exact code, so fetch/
+// layout/predictor effects cancel and only D-cache state differs.
+// (An earlier version timed two separately-compiled loops over sets the
+// CRT bss-clear had already cached — the trace showed 32/32 "cold" hits
+// and a ~2x issue-rate difference coming from the I-side, not the
+// D-cache.)
+__attribute__((noinline))
+static unsigned int Read12(int tagA, int tagB) {
+    volatile unsigned int* a = line(tagA, 0);
+    volatile unsigned int* b = line(tagB, 0);
+    unsigned int s = 0;
+    s += a[0*2] + a[1*2] + a[2*2] + a[3*2]
+       + a[4*2] + a[5*2] + a[6*2] + a[7*2];
+    s += b[0*2] + b[1*2] + b[2*2] + b[3*2];
+    return s;
+}
+
 int main(void) {
     unsigned int sum = 0, ref = 0;
     unsigned int c0, c1, c2, c3;
@@ -93,27 +111,29 @@ int main(void) {
     { volatile unsigned int absorb = buf[0]; (void)absorb; }
     for (volatile int d = 0; d < 64; d++) ;
 
-    // [a] Timed warm re-read of the 32 untouched preserved lines
-    // (tags 2..5), then a same-shape timed COLD read of 32 never-touched
-    // lines (sets 24..31, bss zeros). Unrolled inner reads keep loop
-    // overhead from burying the hit/miss difference.
+    // [a] Timed comparison over two 12-line sets whose D-cache state
+    // differs BY PROTOCOL GUARANTEE, using the identical Read12 code:
+    //   warm = tags 2..3 (untouched -> preserved -> present);
+    //   cold = tags 0..1 (FA-aliased -> probe-invalidated -> absent).
+    // A first untimed call trains the branch predictor and I-cache for
+    // both timed calls.
+    sum += Read12(2, 3);                   // warm-up (also warm data)
     c2 = rdmcycle();
-    for (int t = 2; t < 6; t++) {
+    sum += Read12(2, 3);                   // 12 preserved hits
+    c3 = rdmcycle();
+    warmTime = c3 - c2;
+
+    c0 = rdmcycle();
+    sum += Read12(0, 1);                   // 12 probe-invalidated misses
+    c1 = rdmcycle();
+    missBase = c1 - c0;
+
+    // Untouched preserved lines beyond the timed sets, read untimed.
+    for (int t = 4; t < 6; t++) {
         volatile unsigned int* b = line(t, 0);
         sum += b[0*2] + b[1*2] + b[2*2] + b[3*2]
              + b[4*2] + b[5*2] + b[6*2] + b[7*2];
     }
-    c3 = rdmcycle();
-    warmTime = c3 - c2;                    // 32 preserved hits
-
-    c0 = rdmcycle();
-    for (int t = 2; t < 6; t++) {
-        volatile unsigned int* b = &buf[(t * TAG_STRIDE + 24 * SET_STRIDE) / 4];
-        sum += b[0*2] + b[1*2] + b[2*2] + b[3*2]
-             + b[4*2] + b[5*2] + b[6*2] + b[7*2];
-    }
-    c1 = rdmcycle();
-    missBase = c1 - c0;                    // 32 cold misses (bss zeros)
 
     // Full correctness sweep (all tags, incl. invalidated/refetched and
     // FA-modified lines).
@@ -121,10 +141,18 @@ int main(void) {
         for (int s = 0; s < SET_N; s++)
             sum += *line(t, s);
 
-    // Software mirror. (Cold reads are untouched bss: value 0.)
+    // Software mirror.
     for (int s = 0; s < SET_N; s++)                    // FA alias loads
         ref += (unsigned int)(0 * 977 + s * 31 + 5);
-    for (int t = 2; t < 6; t++)                        // warm re-read
+    for (int k = 0; k < 2; k++) {                      // Read12(2,3) x2
+        for (int s = 0; s < SET_N; s++) ref += (unsigned int)(2 * 977 + s * 31 + 5);
+        for (int s = 0; s < 4; s++)     ref += (unsigned int)(3 * 977 + s * 31 + 5);
+    }
+    for (int s = 0; s < SET_N; s++)                    // Read12(0,1): tag 0
+        ref += (unsigned int)(0 * 977 + s * 31 + 5);
+    for (int s = 0; s < 4; s++)                        // Read12(0,1): tag 1 (FA-stored)
+        ref += (unsigned int)(0xF000 + s);
+    for (int t = 4; t < 6; t++)                        // untimed tag 4..5 reads
         for (int s = 0; s < SET_N; s++) ref += (unsigned int)(t * 977 + s * 31 + 5);
     for (int t = 0; t < 6; t++)                        // final sweep
         for (int s = 0; s < SET_N; s++) {
@@ -132,16 +160,16 @@ int main(void) {
             else                 ref += (unsigned int)(t * 977 + s * 31 + 5);
         }
 
-    print_str("cold read (32 lines): "); serial_out_dec(missBase); print_str("\n");
-    print_str("warm read (32 kept):  "); serial_out_dec(warmTime); print_str("\n");
+    print_str("cold read (12 probe-invalidated): "); serial_out_dec(missBase); print_str("\n");
+    print_str("warm read (12 preserved):         "); serial_out_dec(warmTime); print_str("\n");
     print_str("sum: "); serial_out_hex(sum); print_str("\n");
     print_str("ref: "); serial_out_hex(ref); print_str("\n");
 
-    // Bit1: values correct AND preserved hits ~1.5x cheaper than the
-    // same-shape cold read. If preservation regresses, warm == cold and
-    // this fails unambiguously; real hits pass with margin (measured
-    // 341 vs 565 at the default config; the load->add dependency chain
-    // keeps per-hit cost ~10 cycles). Bit0: SA mode.
-    return (((sum == ref) && (warmTime * 3 < missBase * 2)) ? 2 : 0) |
+    // Bit1: values correct AND the 12 preserved hits are decisively
+    // cheaper than the 12 protocol-guaranteed misses through IDENTICAL
+    // code. If preservation regresses, warm == cold (both miss) and
+    // this fails; if the probe regresses, cold == warm (both hit) and
+    // it also fails. Bit0: SA mode.
+    return (((sum == ref) && (warmTime * 4 < missBase * 3)) ? 2 : 0) |
            (((read_mcachectl() & CACHECTL_FA_MODE) == 0) ? 1 : 0);
 }
