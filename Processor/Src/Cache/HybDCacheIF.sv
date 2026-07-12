@@ -150,6 +150,16 @@ input
     // Flush kind for the walker (FULL / TO_FA / TO_SA), derived by the
     // top module from dcFlushIsFenceI and the switch direction.
     DCacheFlushKind flushKind;
+    // In-flight victim locations (miss handler -> mux): from victim-data
+    // capture until the fill overwrites the slot, the victim's array
+    // location holds a still-tag-valid line whose WRITEBACK SNAPSHOT was
+    // already taken. A store serving as a HIT on that location is
+    // silently lost (write lands after the snapshot, slot then
+    // overwritten). The FA serve path must suppress store serves there
+    // (SA mode is shielded by the index-based mshrConflict).
+    logic           mshrVictimLocked[MSHR_NUM];
+    DCacheIndexPath mshrVictimRow[MSHR_NUM];
+    DCacheWayPath   mshrVictimWay[MSHR_NUM];
     // Mode switch in its post-flush tail (dcFlushComplete seen, activeFA
     // not yet swapped): the arbiter keeps LSU requests blocked through
     // this window — under Phase-2 keep-valid semantics a store granted
@@ -217,6 +227,7 @@ input
         cacheArrayInSel, cacheArrayOutSel, cacheArrayInGrant,
         dataArrayDirtyOut,
         mshrAddr, mshrValid, mshrPhase, mshrData, mshrCacheReq,
+        mshrVictimLocked, mshrVictimRow, mshrVictimWay,
     output
         mshrVictimReadCollided,
         mshrCacheMuxTagOut, mshrCacheMuxDataOut,
@@ -268,6 +279,7 @@ input
         mshrCacheReq, mshrCacheMuxIn,
         mshrMemReq, mshrMemMuxIn,
         mshrValid, mshrAddr, mshrPhase, mshrData,
+        mshrVictimLocked, mshrVictimRow, mshrVictimWay,
         mshrFlushComplete
     );
 

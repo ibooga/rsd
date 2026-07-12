@@ -127,6 +127,11 @@ test:
 
 test-all: test-1 test-2
 	@echo "==== Test Successful (all) ===="
+
+# Configuration-matrix gate: builds and tests multiple cache geometries
+# (see Scripts/run_test_matrix.sh; pass config names to run a subset).
+test-matrix:
+	Scripts/run_test_matrix.sh
 test-1: $(LEVEL1_TESTS)
 	@echo "==== Test Successful (test-1) ===="
 test-2: $(LEVEL2_TESTS)

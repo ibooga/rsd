@@ -97,14 +97,35 @@ localparam CONF_MDT_ENTRY_NUM = 1024;   // The number of prediction table entrie
 // This parameter must be a power of two. 1 is OK.
 localparam CONF_DCACHE_WAY_NUM = 8;
 
+// The cache-geometry parameters below are build-overridable for the
+// configuration matrix (Scripts/run_test_matrix.sh) and the dimension
+// study: pass +define+RSD_CONF_<NAME>=<value> via RSD_EXTRA_CFG.
+
 // FA mode (RSD_USE_FA_DCACHE): row count is CONF_DCACHE_FA_ROW_NUM.
 //   Supports non-power-of-2 values. Searched one row per cycle.
 //   Total entries = WAY_NUM * FA_ROW_NUM
 //   Search latency = FA_ROW_NUM cycles
+`ifdef RSD_CONF_DCACHE_FA_ROW_NUM
+localparam CONF_DCACHE_FA_ROW_NUM = `RSD_CONF_DCACHE_FA_ROW_NUM;
+`else
 localparam CONF_DCACHE_FA_ROW_NUM = 8;  // 8x8: 64 entries, 8-cycle search
+`endif
 
 // SA mode: row count is 2^CONF_DCACHE_INDEX_BIT_WIDTH (power-of-2 only).
+`ifdef RSD_CONF_DCACHE_INDEX_BIT_WIDTH
+localparam CONF_DCACHE_INDEX_BIT_WIDTH = `RSD_CONF_DCACHE_INDEX_BIT_WIDTH;
+`else
 localparam CONF_DCACHE_INDEX_BIT_WIDTH = 6;  // 64 sets (standard SA)
+`endif
+
+// FA victim policy: 0 = tree-PLRU (phantom-clamped), 1 = LFSR-randomized
+// (closes the eviction/recency channel; the leakage-vs-hit-rate
+// experiment axis).
+`ifdef RSD_CONF_DCACHE_FA_POLICY_RANDOM
+localparam CONF_DCACHE_FA_POLICY_RANDOM = `RSD_CONF_DCACHE_FA_POLICY_RANDOM;
+`else
+localparam CONF_DCACHE_FA_POLICY_RANDOM = 0;
+`endif
 
 // HYB mode: physical depth of the narrow (SA-only) tag SRAM.
 // The narrow region NEEDS exactly (2^INDEX_BIT_WIDTH - FA_ROW_NUM) rows
@@ -114,13 +135,22 @@ localparam CONF_DCACHE_INDEX_BIT_WIDTH = 6;  // 64 sets (standard SA)
 // 56x14 macro is compiled — depth legality must be probed on biaseda
 // (HybDCache_TwoRegion_Design.md §10). Must be >= the need; simulation
 // works at any value.
-localparam CONF_DCACHE_NARROW_TAG_DEPTH = 64;
+`ifdef RSD_CONF_DCACHE_NARROW_TAG_DEPTH
+localparam CONF_DCACHE_NARROW_TAG_DEPTH = `RSD_CONF_DCACHE_NARROW_TAG_DEPTH;
+`else
+// Default: full SA depth — the always-safe padding at any geometry.
+localparam CONF_DCACHE_NARROW_TAG_DEPTH = 1 << CONF_DCACHE_INDEX_BIT_WIDTH;
+`endif
 
 // Line size. This parameter must be a power of two.
 localparam CONF_DCACHE_LINE_BYTE_NUM = 8;     
 
 // The number of MSHR entries.
-localparam CONF_DCACHE_MSHR_NUM = 2;   
+`ifdef RSD_CONF_DCACHE_MSHR_NUM
+localparam CONF_DCACHE_MSHR_NUM = `RSD_CONF_DCACHE_MSHR_NUM;
+`else
+localparam CONF_DCACHE_MSHR_NUM = 2;
+`endif   
 
 
 // --- I-cache

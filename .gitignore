@@ -104,3 +104,4 @@ hs*.dmp
 /.project
 /.history
 
+matrix_results/

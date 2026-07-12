@@ -125,10 +125,13 @@ int main(void) {
     print_str("sum: "); serial_out_hex(sum); print_str("\n");
     print_str("ref: "); serial_out_hex(ref); print_str("\n");
 
-    // Bit1: values correct AND preserved N hits at least 2x cheaper than
-    // flushed W misses through identical code (fails if preservation
-    // breaks: N misses too; fails if region-W flushing broke: W hits).
-    // Bit0: back in SA mode.
-    return (((sum == ref) && (readN * 2 < readW)) ? 2 : 0) |
+    // Bit1: values correct AND preserved N hits decisively cheaper than
+    // flushed W misses through identical code. Threshold readN*3 < readW*2
+    // (N < ~0.67 W) is robust across MSHR counts: more MSHRs parallelize
+    // the W cold-miss stream and shrink the absolute margin, but preserved
+    // hits stay far cheaper. Fails clearly if preservation breaks (N
+    // becomes a cold-miss stream -> readN ~= readW -> 3W < 2W false) or if
+    // region-W flushing breaks (W hits -> readW collapses). Bit0: SA mode.
+    return (((sum == ref) && (readN * 3 < readW * 2)) ? 2 : 0) |
            (((read_mcachectl() & CACHECTL_FA_MODE) == 0) ? 1 : 0);
 }

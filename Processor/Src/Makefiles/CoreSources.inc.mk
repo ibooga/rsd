@@ -5,12 +5,21 @@
 # * RSD_MARCH_UNIFIED_LDST_MEM_PIPE:  Use unified LS/ST pipeline
 # * RSD_MARCH_INT_ISSUE_WIDTH=N: Set issue width to N
 # * RSD_MARCH_UNIFIED_MULDIV_MEM_PIPE: Integrate mul/div to a memory pipe
+# Cache mode define, overridable per build (test matrix / dimension
+# study): RSD_CACHE_MODE_DEFINE="+define+RSD_USE_FA_DCACHE" for the
+# pure-FA build, empty for the plain SA cache.
+RSD_CACHE_MODE_DEFINE ?= +define+RSD_USE_HYB_DCACHE
+
 RSD_SRC_CFG = \
 	+define+RSD_MARCH_INT_ISSUE_WIDTH=2 \
 	+define+RSD_MARCH_FP_PIPE \
 	+define+RSD_ENABLE_ZBA \
 	+define+RSD_ENABLE_ZICOND \
-	+define+RSD_USE_HYB_DCACHE\
+	$(RSD_CACHE_MODE_DEFINE) \
+
+# Extra build-time defines (geometry overrides etc.), from the
+# environment: RSD_EXTRA_CFG="+define+RSD_CONF_DCACHE_FA_ROW_NUM=16 ..."
+RSD_SRC_CFG += $(RSD_EXTRA_CFG)
 
 # To enable a cache mode, uncomment ONE of these lines and add it
 # BEFORE the blank line above (with a trailing backslash):

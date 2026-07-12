@@ -28,6 +28,7 @@ package CacheSystemTypes;
     // The remaining cache parameters must be fixed or calculated by the following
     // parameters.
     localparam DCACHE_WAY_NUM = CONF_DCACHE_WAY_NUM;                 // The number of ways in a single set
+    localparam DCACHE_FA_POLICY_RANDOM = CONF_DCACHE_FA_POLICY_RANDOM;  // FA victim policy (0=PLRU, 1=random)
     localparam DCACHE_LINE_BYTE_NUM = CONF_DCACHE_LINE_BYTE_NUM;     // Line size
     localparam MSHR_NUM = CONF_DCACHE_MSHR_NUM;                      // The number of MSHR entries.
 

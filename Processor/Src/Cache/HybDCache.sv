@@ -282,7 +282,7 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         .RESERVATION_NUM(MSHR_NUM),
         .RESERVE_PORT_NUM(MSHR_NUM),
         .TOUCH_PORT_NUM(DCACHE_ARRAY_PORT_NUM),
-        .POLICY_RANDOM(0)
+        .POLICY_RANDOM(DCACHE_FA_POLICY_RANDOM)
     ) victimSelector (
         .clk(port.clk),
         .rst(port.rst),
@@ -530,7 +530,11 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             /* verilator lint_on UNSIGNED */
 
             // Region W: single-way write from the logical port write.
-            tagWRow[p]        = HYB_FA_ROW_W'(tagArrayIndex[p]);
+            // Clamped for region-N indexes (the FF module is addressed
+            // every cycle; at non-power-of-2 FA_ROW_NUM a truncated
+            // region-N index could exceed ROW_NUM).
+            tagWRow[p]        = tagIndexIsRegionW[p]
+                              ? HYB_FA_ROW_W'(tagArrayIndex[p]) : '0;
             tagWWE[p]         = !port.rst && port.tagArrayWE[p] &&
                                 tagIndexIsRegionW[p];
             tagWWay[p]        = port.tagArrayWriteWay[p];
@@ -1082,6 +1086,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
 
     // FA serve decision, shared by muxTagOut and the data/LRU overrides
     logic faServeHit   [DCACHE_LSU_PORT_NUM];
+    logic storeServeVictimLocked[DCACHE_LSU_PORT_NUM];
     logic faGenuineMiss[DCACHE_LSU_PORT_NUM];
 
     logic currentReqValid[DCACHE_LSU_PORT_NUM];
@@ -1294,10 +1299,33 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                             currentReqValid[r];
             stAllocTag[r] = stQueryTag[r];
 
+            // Victim-location lock: an in-flight eviction snapshotted its
+            // victim's data for writeback and will overwrite the slot at
+            // fill time. A STORE serving as a hit on that exact location
+            // is silently lost — its data-stage write lands after the
+            // snapshot and is then overwritten by the fill. Suppress
+            // store serves whose hit location matches a locked victim
+            // (the store replays and resolves correctly once the fill
+            // lands). Loads may still serve. SA mode is already shielded:
+            // a victim shares its set with the miss address, so the
+            // index-based mshrConflict blocks the store. (Found by the
+            // config matrix at FA_ROW_NUM=4 under capacity-eviction
+            // pressure.)
+            storeServeVictimLocked[r] = FALSE;
+            if (r >= DCACHE_LSU_READ_PORT_NUM) begin
+                for (int m = 0; m < MSHR_NUM; m++) begin
+                    if (port.mshrVictimLocked[m] &&
+                        port.mshrVictimRow[m] == DCacheIndexPath'(stQueryHitRow[r]) &&
+                        port.mshrVictimWay[m] == stQueryHitWay[r])
+                        storeServeVictimLocked[r] = TRUE;
+                end
+            end
+
             // Serve decision (also drives the data-array and LRU overrides)
             faServeHit[r] =
                 port.activeFA && DCACHE_FA_ROW_NUM > 1 &&
                 stQueryPresent[r] && stQueryDone[r] && stQueryHit[r] &&
+                !storeServeVictimLocked[r] &&
                 (r >= DCACHE_LSU_READ_PORT_NUM ||
                  !mshrAddrHit[portOutRegTagStg[r]] ||
                  mshrReadHit[portOutRegTagStg[r]]);
@@ -2017,6 +2045,26 @@ module HybDCacheMissHandler(
             port.mshrData[i] = mshr[i].line;
             port.mshrValid[i] = mshr[i].valid;
             port.mshrAddr[i] = mshr[i].newAddr;
+            // Victim-location lock: from data capture (RECEIVE_DATA has
+            // registered the writeback snapshot) until the fill
+            // overwrites the slot at MISS_WRITE_CACHE_REQUEST. Applies
+            // to clean victims too: a store landing after the snapshot
+            // is lost either way (memory never sees it).
+            // The fill target (evictRow/evictWay) is doomed from the
+            // victim-data snapshot (RECEIVE_DATA) until the fill lands
+            // (MISS_WRITE_CACHE_REQUEST): a store serving as a hit there
+            // is overwritten by the fill. victimValid is NOT required —
+            // it is cleared at MISS_READ_MEM_REQUEST, but the slot stays
+            // doomed; a store can only hit a VALID line, and any valid
+            // line at the fill target will be destroyed by the fill, so
+            // suppressing is always correct (the store replays and, once
+            // the fill lands, misses and allocates its own MSHR).
+            port.mshrVictimLocked[i] =
+                mshr[i].valid &&
+                mshr[i].phase >= MSHR_PHASE_VICTIM_RECEIVE_DATA &&
+                mshr[i].phase <= MSHR_PHASE_MISS_WRITE_CACHE_REQUEST;
+            port.mshrVictimRow[i] = mshr[i].evictRow;
+            port.mshrVictimWay[i] = mshr[i].evictWay;
         end
         port.mshrFlushComplete = mshrFlushComplete[0];
     end
@@ -2246,6 +2294,9 @@ module HybDCacheMissHandler(
                     end
                 end
 
+`ifdef RSD_HYB_DCACHE_TRACE
+                // (value-level trace hooks live in the phases below)
+`endif
                 MSHR_PHASE_FLUSH_DIRTY_CLEAR: begin
                     // Clear the walked way's dirty bit without touching
                     // tag/valid/data: dataWE=1 with byteWE='0 (the dirty
@@ -2428,6 +2479,11 @@ module HybDCacheMissHandler(
                 end
 
                 MSHR_PHASE_VICTIM_WRITE_TO_MEM: begin
+`ifdef RSD_HYB_DCACHE_TRACE
+                    if (port.mshrMemGrt[i] && port.mshrMemMuxOut[i].ack)
+                        $display("[DC-WBDATA] mshr=%0d addr=%08x data=%016x",
+                            i, mshr[i].victimAddr, mshr[i].line);
+`endif
                     port.mshrMemReq[i] = TRUE;
                     port.mshrMemMuxIn[i].we = TRUE;
                     port.mshrMemMuxIn[i].addr = mshr[i].victimAddr;
@@ -2481,6 +2537,11 @@ module HybDCacheMissHandler(
                 MSHR_PHASE_PROBE_REQUEST: begin
                     if (!mshr[i].lineArrived && port.memAccessResult.valid &&
                         mshr[i].memSerial == port.memAccessResult.serial) begin
+`ifdef RSD_HYB_DCACHE_TRACE
+                        $display("[DC-MEMDATA] mshr=%0d addr=%08x data=%016x",
+                            i, HybToLineAddrFromFullAddr(mshr[i].newAddr),
+                            port.memAccessResult.data);
+`endif
                         nextMSHR[i].line = port.memAccessResult.data;
                         nextMSHR[i].newValid = TRUE;
                         nextMSHR[i].lineArrived = TRUE;
@@ -2500,6 +2561,11 @@ module HybDCacheMissHandler(
                 MSHR_PHASE_PROBE_RECEIVE_TAG: begin
                     if (!mshr[i].lineArrived && port.memAccessResult.valid &&
                         mshr[i].memSerial == port.memAccessResult.serial) begin
+`ifdef RSD_HYB_DCACHE_TRACE
+                        $display("[DC-MEMDATA] mshr=%0d addr=%08x data=%016x",
+                            i, HybToLineAddrFromFullAddr(mshr[i].newAddr),
+                            port.memAccessResult.data);
+`endif
                         nextMSHR[i].line = port.memAccessResult.data;
                         nextMSHR[i].newValid = TRUE;
                         nextMSHR[i].lineArrived = TRUE;
@@ -2526,6 +2592,11 @@ module HybDCacheMissHandler(
                 MSHR_PHASE_PROBE_INVALIDATE: begin
                     if (!mshr[i].lineArrived && port.memAccessResult.valid &&
                         mshr[i].memSerial == port.memAccessResult.serial) begin
+`ifdef RSD_HYB_DCACHE_TRACE
+                        $display("[DC-MEMDATA] mshr=%0d addr=%08x data=%016x",
+                            i, HybToLineAddrFromFullAddr(mshr[i].newAddr),
+                            port.memAccessResult.data);
+`endif
                         nextMSHR[i].line = port.memAccessResult.data;
                         nextMSHR[i].newValid = TRUE;
                         nextMSHR[i].lineArrived = TRUE;
@@ -2568,6 +2639,13 @@ module HybDCacheMissHandler(
                 end
 
                 MSHR_PHASE_MISS_READ_MEM_RECEIVE: begin
+`ifdef RSD_HYB_DCACHE_TRACE
+                    if (!mshr[i].lineArrived && port.memAccessResult.valid &&
+                        mshr[i].memSerial == port.memAccessResult.serial)
+                        $display("[DC-MEMDATA] mshr=%0d addr=%08x data=%016x",
+                            i, HybToLineAddrFromFullAddr(mshr[i].newAddr),
+                            port.memAccessResult.data);
+`endif
                     if (!mshr[i].lineArrived &&
                         !(port.memAccessResult.valid &&
                           mshr[i].memSerial == port.memAccessResult.serial))
@@ -2622,6 +2700,12 @@ module HybDCacheMissHandler(
                 end
 
                 MSHR_PHASE_MISS_WRITE_CACHE_REQUEST: begin
+`ifdef RSD_HYB_DCACHE_TRACE
+                    if (port.mshrCacheGrt[i])
+                        $display("[DC-FILLDATA] mshr=%0d addr=%08x data=%016x dirty=%0d",
+                            i, HybToLineAddrFromFullAddr(mshr[i].newAddr),
+                            mshr[i].line, mshr[i].isAllocatedByStore);
+`endif
                     port.mshrCacheReq[i] = TRUE;
                     port.mshrCacheMuxIn[i].tagWE = TRUE;
                     port.mshrCacheMuxIn[i].dataWE = TRUE;
@@ -3088,6 +3172,45 @@ module HybDCache(
         for (int i = 0; i < MSHR_NUM; i++)
             hybPort.mshrCanBeInvalidDirect[i] = lsuMakeMSHRCanBeInvalidDirect[i];
     end
+
+`ifdef RSD_HYB_DCACHE_TRACE
+    // DC-DATA: value-level trace (loads served, store-hit writes,
+    // fills, victim writebacks) for data-path debugging.
+    longint trTopCycle;
+    logic trHitDataStg[DCACHE_LSU_READ_PORT_NUM];
+    always_ff @(posedge lsu.clk) begin
+        if (lsu.rst) begin
+            trTopCycle <= 0;
+            for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++)
+                trHitDataStg[i] <= FALSE;
+        end
+        else begin
+            trTopCycle <= trTopCycle + 1;
+            for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+                // hit[] is TAG-stage; delay it so the print is gated by
+                // the DATA-stage hit of the SAME load whose address
+                // (dcReadAddrRegDataStg) and data are presented.
+                trHitDataStg[i] <= hit[i];
+                if (trHitDataStg[i])
+                    $display("[DC-LDDATA %6d] addr=%08x data=%016x",
+                        trTopCycle, dcReadAddrRegDataStg[i],
+                        hybPort.lsuMuxDataOut[i].dataDataOut);
+            end
+            if (lsu.dcWriteReq && hybPort.lsuCacheGrt[DCACHE_LSU_WRITE_PORT_BEGIN])
+                $display("[DC-STDATA %6d] addr=%08x data=%016x be=%02x",
+                    trTopCycle, lsu.dcWriteAddr, lsu.dcWriteData,
+                    lsu.dcWriteByteWE);
+            // MSHR bypass serves: data delivered via mshrReadData at the
+            // TAG stage, not through the mux data output.
+            for (int i = 0; i < DCACHE_LSU_READ_PORT_NUM; i++) begin
+                if (lsuMSHRReadHit[i] && lsuCacheGrtReg[i])
+                    $display("[DC-BYDATA %6d] addr=%08x data=%016x",
+                        trTopCycle, dcReadAddrRegTagStg[i],
+                        lsuMSHRReadData[i]);
+            end
+        end
+    end
+`endif
 
     // =========================================================================
     // Switch FSM
