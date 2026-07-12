@@ -40,16 +40,21 @@ package CacheSystemTypes;
     localparam DCACHE_INDEX_BIT_WIDTH = CONF_DCACHE_INDEX_BIT_WIDTH;
     localparam DCACHE_INDEX_NUM = 1 << DCACHE_INDEX_BIT_WIDTH;
     localparam DCACHE_FA_ROW_NUM = CONF_DCACHE_FA_ROW_NUM;
+    // Instantiated depth of the narrow (SA-only) tag SRAM; >= the need
+    // (INDEX_NUM - FA_ROW_NUM), padded up to an existing macro shape.
+    localparam DCACHE_NARROW_TAG_DEPTH = CONF_DCACHE_NARROW_TAG_DEPTH;
     // FA row count must not exceed SA row count (physical array depth)
     // (static check via generate-if; initial assert not supported by Verilator)
 `elsif RSD_USE_FA_DCACHE
     localparam DCACHE_INDEX_NUM = CONF_DCACHE_FA_ROW_NUM;
     localparam DCACHE_INDEX_BIT_WIDTH = (DCACHE_INDEX_NUM > 1) ? $clog2(DCACHE_INDEX_NUM) : 0;
     localparam DCACHE_FA_ROW_NUM = CONF_DCACHE_FA_ROW_NUM;
+    localparam DCACHE_NARROW_TAG_DEPTH = 1;  // No narrow region (pure FA)
 `else
     localparam DCACHE_INDEX_BIT_WIDTH = CONF_DCACHE_INDEX_BIT_WIDTH;
     localparam DCACHE_INDEX_NUM = 1 << DCACHE_INDEX_BIT_WIDTH;
     localparam DCACHE_FA_ROW_NUM = 0;  // Not used in SA-only mode
+    localparam DCACHE_NARROW_TAG_DEPTH = 1;  // Not used in SA-only mode
 `endif
     // Minimum 1-bit to avoid 0-width type when INDEX_BIT_WIDTH = 0
     localparam DCACHE_INDEX_PATH_WIDTH = (DCACHE_INDEX_BIT_WIDTH > 0) ? DCACHE_INDEX_BIT_WIDTH : 1;

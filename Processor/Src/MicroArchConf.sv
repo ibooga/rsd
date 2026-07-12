@@ -106,6 +106,16 @@ localparam CONF_DCACHE_FA_ROW_NUM = 8;  // 8x8: 64 entries, 8-cycle search
 // SA mode: row count is 2^CONF_DCACHE_INDEX_BIT_WIDTH (power-of-2 only).
 localparam CONF_DCACHE_INDEX_BIT_WIDTH = 6;  // 64 sets (standard SA)
 
+// HYB mode: physical depth of the narrow (SA-only) tag SRAM.
+// The narrow region NEEDS exactly (2^INDEX_BIT_WIDTH - FA_ROW_NUM) rows
+// (56 here); this parameter is the INSTANTIATED depth, chosen from the
+// macro shapes that actually exist. 64 = the proven TSDN28HPCPUHDB64X14
+// shape (8 idle rows of padding). Set to the exact need (56) once a
+// 56x14 macro is compiled — depth legality must be probed on biaseda
+// (HybDCache_TwoRegion_Design.md §10). Must be >= the need; simulation
+// works at any value.
+localparam CONF_DCACHE_NARROW_TAG_DEPTH = 64;
+
 // Line size. This parameter must be a power of two.
 localparam CONF_DCACHE_LINE_BYTE_NUM = 8;     
 

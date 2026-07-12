@@ -93,18 +93,31 @@ bits at this geometry — exactly the plain DCache's tag word, for which
 TSDN28HPCPUHDB64X14M4MWA is compiled, characterized (2,657.6 µm² each),
 and already wired into RAM.sv (64×14 branch, purely geometric, no
 DCache-specific guard [AR-verified]) and synthesize_tsmc28_sram.tcl.
-Region N instantiates it per way at full 64 depth and never *stores or
-serves* rows 0..FA_ROW_NUM−1 (the macro is physically addressed every
-cycle; the `wasRegionW` select discards its output for low indexes):
-8/64 rows idle (≈ 12.5% of the narrow macro) in exchange for zero
-compiler work and a proven shape. A true 56-deep
-macro is not known to be legal (proven depths: 64/256/512 only).
+Region N NEEDS exactly INDEX_NUM − FA_ROW_NUM rows (56): the SA-only
+sets. **Exact-depth parameterization (post-C7 amendment, 2026-07-11):**
+the instantiated depth is `CONF_DCACHE_NARROW_TAG_DEPTH` — chosen per
+geometry from the macro shapes that actually exist — and physical
+addressing is relocated by FA_ROW_NUM (set FA_ROW_NUM → row 0), so an
+exact-depth SRAM has zero idle rows. The idle-row waste of a padded
+depth is FA_ROW_NUM × WAYS × narrow-word bits — independent of SA
+depth, growing with the FA region — and disappears whenever the exact
+depth is a legal shape.
 
-RTL: `BlockTrueDualPortRAM #(.ENTRY_NUM(DCACHE_INDEX_NUM),
-.ENTRY_BIT_SIZE(DCACHE_SA_TAG_BIT_WIDTH+1))` per way — the same
-instantiation the plain DCache uses, hitting the same macro branch.
-The corruption model attaches automatically (geometry-independent for
-2RW primitives, RAM.sv:300-307).
+Today the parameter is 64: the exact need (56) is not a known-legal
+depth (proven: 64/256/512; the compiler's ranges are undocumented —
+probing on biaseda, §10.1, is what would unlock 56×14), and 64×14 is
+already compiled. The padding is then 8 idle rows ≈ 896 bits ≈ 0.3
+kµm². Both configurations are gated: the 56-deep build runs the full
+test-1/test-hyb suite in Verilator with cycle-identical results (the
+behavioral RAM and corruption model are geometry-independent — only
+synthesis waits for a compiled macro and its RAM.sv branch).
+
+RTL: `BlockTrueDualPortRAM #(.ENTRY_NUM(HYB_NARROW_DEPTH),
+.ENTRY_BIT_SIZE(DCACHE_SA_TAG_BIT_WIDTH+1))` per way, addressed by
+`index − FA_ROW_NUM` (clamped to 0 on region-W cycles, whose output is
+discarded). At the default depth this hits the plain DCache's macro
+branch. The corruption model attaches automatically
+(geometry-independent for 2RW primitives, RAM.sv:300-307).
 
 ### 3.2 Region W: flip-flop tag module
 
@@ -649,9 +662,11 @@ claims.
 
 ## 10. Open questions
 
-1. Compiler legal ranges: probe on biaseda only if a region-W macro
-   (or the uniform 64×20 alternative, §3.3) is ever wanted. Not a
-   Phase 1/2 dependency.
+1. Compiler legal ranges: probe on biaseda. Now wanted for TWO things:
+   a region-W macro alternative (§3.2/§3.3), and the exact narrow depth
+   (§3.1 — a legal 56×14 removes the last idle rows; the RTL is already
+   parameterized and sim-gated for it, so adoption is one config line
+   plus a RAM.sv branch). Not a correctness dependency.
 2. 2P RF compiler (tsn28hpcp2prf): true 2RW or 1R+1W? Not a dependency.
 3. [AR] The Jul-09 Genus baseline was synthesized without the FP
    pipe/ZBA/ZICOND defines (§4.4) — decide whether C4 should also add

@@ -145,6 +145,25 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         (DCACHE_FA_ROW_NUM <= 1) ? 1 : $clog2(DCACHE_FA_ROW_NUM);
     localparam HYB_NARROW_TAG_BITS = DCACHE_SA_TAG_BIT_WIDTH + 1;
 
+    // Exact-depth parameterization: the narrow region NEEDS exactly the
+    // SA-only rows (INDEX_NUM - FA_ROW_NUM); the INSTANTIATED depth is
+    // chosen per geometry from the macro shapes that actually exist
+    // (padded when the exact depth is not a known-legal shape — see
+    // CONF_DCACHE_NARROW_TAG_DEPTH). Physical addressing is relocated
+    // by FA_ROW_NUM so an exact-depth SRAM has zero idle rows.
+    localparam HYB_NARROW_ROW_NUM = DCACHE_INDEX_NUM - DCACHE_FA_ROW_NUM;
+    localparam HYB_NARROW_DEPTH   = DCACHE_NARROW_TAG_DEPTH;
+    localparam HYB_NARROW_IDX_W   =
+        (HYB_NARROW_DEPTH <= 1) ? 1 : $clog2(HYB_NARROW_DEPTH);
+
+    generate
+        if (HYB_TAG_HAS_REGION_N &&
+            HYB_NARROW_DEPTH < HYB_NARROW_ROW_NUM
+        ) begin : gen_narrow_depth_check
+            $error("HybDCacheArray: DCACHE_NARROW_TAG_DEPTH is smaller than the narrow region's row count");
+        end
+    endgenerate
+
     logic tagArrayWE[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
     DCacheIndexPath tagArrayIndex[DCACHE_ARRAY_PORT_NUM];
     DCacheTagValidPath tagArrayIn[DCACHE_ARRAY_PORT_NUM];
@@ -166,6 +185,7 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
 
     // Region N (narrow SRAM) per-way signals: word = {valid, saTag}
     logic tagNWE[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
+    logic [HYB_NARROW_IDX_W-1:0] tagNIndex[DCACHE_ARRAY_PORT_NUM];
     logic [HYB_NARROW_TAG_BITS-1:0] tagNIn[DCACHE_ARRAY_PORT_NUM];
     logic [HYB_NARROW_TAG_BITS-1:0] tagNOut[DCACHE_WAY_NUM][DCACHE_ARRAY_PORT_NUM];
 
@@ -315,18 +335,19 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             );
 
             // Tag region N (per-way, narrow SA-width word {valid, tag}).
-            // Full DCACHE_INDEX_NUM depth — the same geometry as the
-            // plain DCache tag array, so it maps to the already-proven
-            // 64x14 SRAM macro; rows 0..FA_ROW_NUM-1 are never stored
-            // or served (region W owns them).
+            // Depth is HYB_NARROW_DEPTH (>= the SA-only row count,
+            // padded to an existing macro shape when the exact depth is
+            // not known-legal — 64x14 today). Addressing is relocated by
+            // FA_ROW_NUM: set FA_ROW_NUM maps to physical row 0, so an
+            // exact-depth SRAM has zero idle rows.
             if (HYB_TAG_HAS_REGION_N) begin : tagRegionN
                 BlockTrueDualPortRAM #(
-                    .ENTRY_NUM( DCACHE_INDEX_NUM ),
+                    .ENTRY_NUM( HYB_NARROW_DEPTH ),
                     .ENTRY_BIT_SIZE( HYB_NARROW_TAG_BITS )
                 ) tagArray (
                     .clk( port.clk ),
                     .we( tagNWE[way] ),
-                    .rwa( tagArrayIndex ),
+                    .rwa( tagNIndex ),
                     .wv( tagNIn ),
                     .rv( tagNOut[way] )
                 );
@@ -517,6 +538,14 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             tagWWriteValid[p] = tagArrayIn[p].valid;
 
             // Region N: per-way write, narrow word {valid, saTag}.
+            // Physical address relocated by FA_ROW_NUM (set FA_ROW_NUM
+            // -> row 0). The array is addressed every cycle, so for
+            // region-W indexes (output discarded, WE gated) the address
+            // is clamped to 0 to stay in range of an exact-depth SRAM.
+            tagNIndex[p] = tagIndexIsRegionW[p]
+                ? '0
+                : HYB_NARROW_IDX_W'(tagArrayIndex[p]
+                                    - DCacheIndexPath'(DCACHE_FA_ROW_NUM));
             tagNIn[p] = {tagArrayIn[p].valid,
                          tagArrayIn[p].tag[DCACHE_SA_TAG_BIT_WIDTH-1:0]};
             for (int way = 0; way < DCACHE_WAY_NUM; way++) begin
