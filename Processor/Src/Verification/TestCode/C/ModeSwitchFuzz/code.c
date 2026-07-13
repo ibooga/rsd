@@ -1,4 +1,5 @@
 #include "../lib.c"
+#include "../cachectl.h"
 
 // ModeSwitchFuzz: LFSR-randomized interleaving of loads, stores, mode
 // switches, FENCE.I, and back-to-back mcachectl toggles, each load
@@ -40,8 +41,6 @@
 // 2) runs underneath. Geometry-portable: switches are inert in pure-FA/
 // SA builds but the data-integrity check still holds.
 
-#define CSR_MCACHECTL     0x7C0
-#define CACHECTL_FA_MODE  (1 << 0)
 #define NLINES            128          // 1 KB = 2x FA capacity (64)
 #define HOTLO             28           // hot window [HOTLO, HOTLO+HOTN):
 #define HOTN              72           // 72 lines, just over FA capacity
@@ -56,18 +55,6 @@ static unsigned int rng(void) {        // xorshift32, deterministic
     x ^= x << 13; x ^= x >> 17; x ^= x << 5;
     rng_state = x;
     return x;
-}
-
-static inline unsigned int read_mcachectl(void) {
-    unsigned int v; asm volatile ("csrr %0, %1" : "=r"(v) : "i"(CSR_MCACHECTL)); return v;
-}
-static inline void set_fa_mode(void)   { asm volatile ("csrs %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE)); }
-static inline void clear_fa_mode(void) { asm volatile ("csrc %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE)); }
-static inline void fence_i(void)       { asm volatile (".word 0x0000100F" ::: "memory"); }  // march lacks zifencei
-
-void print_str(const char* s) {
-    volatile char* o = (char*)SERIAL_ADDRESS;
-    while (*s) *o = *s++;
 }
 
 // buf: one word per line (stride 2 words = 8B lines). mirror is a

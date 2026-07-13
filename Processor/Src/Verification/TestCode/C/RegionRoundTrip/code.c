@@ -1,4 +1,5 @@
 #include "../lib.c"
+#include "../cachectl.h"
 
 // RegionRoundTrip: fill region W AND region N in SA mode, switch to FA
 // and fill the FA cache, switch back — then observe the split:
@@ -17,22 +18,9 @@
 //   alias-class : tag 1, sets 32..35  (4 lines, loaded by FA -> probed)
 //   FA-fill     : tags 2..5, sets 40..55 (64 lines = FA capacity)
 
-#define CSR_MCACHECTL     0x7C0
-#define CACHECTL_FA_MODE  (1 << 0)
 #define SET_STRIDE   8
 #define TAG_STRIDE   512
 
-static inline unsigned int read_mcachectl(void) {
-    unsigned int val;
-    asm volatile ("csrr %0, %1" : "=r"(val) : "i"(CSR_MCACHECTL));
-    return val;
-}
-static inline void set_fa_mode(void) {
-    asm volatile ("csrs %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));
-}
-static inline void clear_fa_mode(void) {
-    asm volatile ("csrc %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));
-}
 static inline unsigned int rdmcycle(void) {
     unsigned int val;
     asm volatile ("csrr %0, 0xB00" : "=r"(val));
@@ -41,13 +29,6 @@ static inline unsigned int rdmcycle(void) {
 static inline void absorb_switch(volatile unsigned int* p) {
     volatile unsigned int a = *p; (void)a;
     for (volatile int d = 0; d < 64; d++) ;
-}
-
-void print_str(const char* str) {
-    volatile char* outputAddr = (char*)SERIAL_ADDRESS;
-    while (*str) {
-        *outputAddr = *str++;
-    }
 }
 
 static volatile unsigned int buf[6 * TAG_STRIDE / 4]

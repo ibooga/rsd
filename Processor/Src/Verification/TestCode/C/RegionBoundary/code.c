@@ -1,4 +1,5 @@
 #include "../lib.c"
+#include "../cachectl.h"
 
 // Region-boundary directed test for the two-region HybDCache tag array
 // (notes/HybDCache_TwoRegion_Design.md §4.5).
@@ -18,30 +19,10 @@
 // kernel runs in SA mode (where sets exist), then once more after
 // switching to FA mode (region W only) to confirm the switch path.
 
-#define CSR_MCACHECTL     0x7C0
-#define CACHECTL_FA_MODE  (1 << 0)
-
 #define SET_STRIDE   8            // 8B lines
 #define TAG_STRIDE   512          // 64 sets x 8B
 #define N_TAGS       9            // ways + 1: forces evictions
 #define ITER         64
-
-static inline unsigned int read_mcachectl(void) {
-    unsigned int val;
-    asm volatile ("csrr %0, %1" : "=r"(val) : "i"(CSR_MCACHECTL));
-    return val;
-}
-
-static inline void set_fa_mode(void) {
-    asm volatile ("csrs %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));
-}
-
-void print_str(const char* str) {
-    volatile char* outputAddr = (char*)SERIAL_ADDRESS;
-    while (*str) {
-        *outputAddr = *str++;
-    }
-}
 
 // N_TAGS * 512B, aligned so "set" arithmetic is exact.
 static volatile unsigned int buf[N_TAGS * TAG_STRIDE / 4]

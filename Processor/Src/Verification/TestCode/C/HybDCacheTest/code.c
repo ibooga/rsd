@@ -1,29 +1,9 @@
 #include "../lib.c"
-
-// Custom Machine Cache Control CSR
-#define CSR_MCACHECTL     0x7C0
-#define CACHECTL_FA_MODE  (1 << 0)
+#include "../cachectl.h"
 
 #define DCACHE_LINE_BYTE_NUM 8
 #define ALIGNED_SIZE         (DCACHE_LINE_BYTE_NUM * 64)  // 64 sets
 #define NUM_ENTRIES          32  // test entries
-
-void print_str(const char* str) {
-    volatile char* outputAddr = (char*)SERIAL_ADDRESS;
-    while (*str) {
-        *outputAddr = *str++;
-    }
-}
-
-static inline unsigned int read_mcachectl(void) {
-    unsigned int val;
-    asm volatile ("csrr %0, %1" : "=r"(val) : "i"(CSR_MCACHECTL));
-    return val;
-}
-
-static inline void set_fa_mode(void) {
-    asm volatile ("csrs %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));
-}
 
 static inline void set_sa_mode(void) {
     asm volatile ("csrc %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));

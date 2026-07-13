@@ -1,28 +1,5 @@
 #include "../lib.c"
-
-// Custom Machine Cache Control CSR
-#define CSR_MCACHECTL     0x7C0
-#define CACHECTL_FA_MODE  (1 << 0)
-
-// Helper to print a string
-void print_str(const char* str) {
-    volatile char* outputAddr = (char*)SERIAL_ADDRESS;
-    while (*str) {
-        *outputAddr = *str++;
-    }
-}
-
-// Read mcachectl CSR
-static inline unsigned int read_mcachectl(void) {
-    unsigned int val;
-    asm volatile ("csrr %0, %1" : "=r"(val) : "i"(CSR_MCACHECTL));
-    return val;
-}
-
-// Set FA mode (fully-associative)
-static inline void set_fa_mode(void) {
-    asm volatile ("csrs %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));
-}
+#include "../cachectl.h"
 
 // Set SA mode (set-associative)
 static inline void set_sa_mode(void) {

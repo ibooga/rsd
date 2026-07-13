@@ -1,4 +1,5 @@
 #include "../lib.c"
+#include "../cachectl.h"
 
 //
 // HybDCache FA-mode stress test
@@ -10,23 +11,9 @@
 // Total capacity: 512 bytes
 //
 
-#define CSR_MCACHECTL     0x7C0
-#define CACHECTL_FA_MODE  (1 << 0)
-
 #define LINE_SIZE   8     // bytes per cache line
 #define FA_ENTRIES  64    // 8 ways x 8 rows
 #define FA_CAPACITY (FA_ENTRIES * LINE_SIZE)  // 512 bytes
-
-void print_str(const char* str) {
-    volatile char* outputAddr = (char*)SERIAL_ADDRESS;
-    while (*str) {
-        *outputAddr = *str++;
-    }
-}
-
-static inline void set_fa_mode(void) {
-    asm volatile ("csrs %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));
-}
 
 static inline void set_sa_mode(void) {
     asm volatile ("csrc %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));

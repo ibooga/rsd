@@ -1,4 +1,5 @@
 #include "../lib.c"
+#include "../cachectl.h"
 
 // FENCE.I-in-FA directed test (HybDCache_TwoRegion_Design.md §5.5 test d).
 // A FENCE.I executed in FA mode must run the FULL writeback+invalidate
@@ -9,35 +10,7 @@
 // mode (after switching back) exercises the TO_SA short walk followed by
 // a FULL walk.
 
-#define CSR_MCACHECTL     0x7C0
-#define CACHECTL_FA_MODE  (1 << 0)
 #define WORDS             256   // 1 KB > FA capacity (512B): forces evictions
-
-static inline unsigned int read_mcachectl(void) {
-    unsigned int val;
-    asm volatile ("csrr %0, %1" : "=r"(val) : "i"(CSR_MCACHECTL));
-    return val;
-}
-
-static inline void set_fa_mode(void) {
-    asm volatile ("csrs %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));
-}
-
-static inline void clear_fa_mode(void) {
-    asm volatile ("csrc %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));
-}
-
-static inline void fence_i(void) {
-    // fence.i encoding (0x0000100F): the toolchain march lacks zifencei
-    asm volatile (".word 0x0000100F" ::: "memory");
-}
-
-void print_str(const char* str) {
-    volatile char* outputAddr = (char*)SERIAL_ADDRESS;
-    while (*str) {
-        *outputAddr = *str++;
-    }
-}
 
 static volatile unsigned int buf[WORDS];
 

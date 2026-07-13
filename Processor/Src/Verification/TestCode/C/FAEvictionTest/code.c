@@ -1,4 +1,5 @@
 #include "../lib.c"
+#include "../cachectl.h"
 
 // FA eviction stress test — runs in whatever cache mode is compiled.
 // Tests store-after-eviction pattern that triggers eviction target collision.
@@ -6,13 +7,6 @@
 #define LINE_SIZE   8
 #define FA_ENTRIES  64   // 8 ways x 8 rows
 #define TOTAL_LINES 192
-
-void print_str(const char* str) {
-    volatile char* outputAddr = (char*)SERIAL_ADDRESS;
-    while (*str) {
-        *outputAddr = *str++;
-    }
-}
 
 volatile uint32_t big_array[TOTAL_LINES * (LINE_SIZE / sizeof(uint32_t))]
     __attribute__ ((aligned (LINE_SIZE)));

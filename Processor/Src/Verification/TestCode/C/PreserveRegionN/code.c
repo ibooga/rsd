@@ -1,4 +1,5 @@
 #include "../lib.c"
+#include "../cachectl.h"
 
 // Region-N preservation directed test
 // (HybDCache_TwoRegion_Design.md §5.5 tests a/b/c).
@@ -19,36 +20,15 @@
 //
 // All values checksum-verified against a software mirror.
 
-#define CSR_MCACHECTL     0x7C0
-#define CACHECTL_FA_MODE  (1 << 0)
-
 #define SET_STRIDE   8
 #define TAG_STRIDE   512
 #define SET_LO       16
 #define SET_N        8
 
-static inline unsigned int read_mcachectl(void) {
-    unsigned int val;
-    asm volatile ("csrr %0, %1" : "=r"(val) : "i"(CSR_MCACHECTL));
-    return val;
-}
-static inline void set_fa_mode(void) {
-    asm volatile ("csrs %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));
-}
-static inline void clear_fa_mode(void) {
-    asm volatile ("csrc %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));
-}
 static inline unsigned int rdmcycle(void) {
     unsigned int val;
     asm volatile ("csrr %0, 0xB00" : "=r"(val));
     return val;
-}
-
-void print_str(const char* str) {
-    volatile char* outputAddr = (char*)SERIAL_ADDRESS;
-    while (*str) {
-        *outputAddr = *str++;
-    }
 }
 
 static volatile unsigned int buf[6 * TAG_STRIDE / 4]

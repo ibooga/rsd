@@ -95,3 +95,11 @@ void serial_out_char(char val)
     volatile char *e_txd = (char*)SERIAL_ADDRESS; // memory mapped I/O
     serial_wait(); *e_txd = val;
 }
+
+void print_str(const char* str)
+{
+    volatile char* outputAddr = (char*)SERIAL_ADDRESS; // memory mapped I/O
+    while (*str) {
+        *outputAddr = *str++;
+    }
+}

@@ -1,8 +1,5 @@
 #include "../lib.c"
-
-// Custom Machine Cache Control CSR (see CacheModeToggle)
-#define CSR_MCACHECTL     0x7C0
-#define CACHECTL_FA_MODE  (1 << 0)
+#include "../cachectl.h"
 
 // Miss-heavy kernel: walks a buffer 4x the FA cache capacity (64 lines
 // x 8B = 512B) so nearly every access misses. This is the acceptance
@@ -13,27 +10,10 @@
 #define BUF_WORDS   (BUF_BYTES / 4)
 #define PASSES      4
 
-static inline unsigned int read_mcachectl(void) {
-    unsigned int val;
-    asm volatile ("csrr %0, %1" : "=r"(val) : "i"(CSR_MCACHECTL));
-    return val;
-}
-
-static inline void set_fa_mode(void) {
-    asm volatile ("csrs %0, %1" :: "i"(CSR_MCACHECTL), "i"(CACHECTL_FA_MODE));
-}
-
 static inline unsigned int rdmcycle(void) {
     unsigned int val;
     asm volatile ("csrr %0, 0xB00" : "=r"(val));
     return val;
-}
-
-void print_str(const char* str) {
-    volatile char* outputAddr = (char*)SERIAL_ADDRESS;
-    while (*str) {
-        *outputAddr = *str++;
-    }
 }
 
 volatile unsigned int buf[BUF_WORDS];
