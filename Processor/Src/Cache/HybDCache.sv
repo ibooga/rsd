@@ -558,22 +558,34 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         end
     end
 
+    // =====================================================================
+    // Simulation shadow of the cache state ({valid, tag, format} per
+    // row x way), mirroring the logical tag writes. Feeds two consumers:
+    //  - the cache-state trace (RSD_HYB_DCACHE_TRACE): state-delta prints
+    //    and full-grid dumps at mode switches / periodically / end;
+    //  - the duplicate-copy invariant checker (on by default under
+    //    !RSD_SYNTHESIS; disable with +define+RSD_HYB_DCACHE_NO_INVARIANT).
+    // The shadow is compiled whenever either consumer is active.
+    // =====================================================================
+`ifndef RSD_SYNTHESIS
+  `ifndef RSD_HYB_DCACHE_NO_INVARIANT
+    `define RSD_HYB_DCACHE_INVARIANT
+  `endif
+`endif
 `ifdef RSD_HYB_DCACHE_TRACE
-    // =====================================================================
-    // Cache-state trace (simulation only, +define+RSD_HYB_DCACHE_TRACE):
-    //  - every logical tag write prints as a state delta (fill or
-    //    invalidate) with its reconstructed line address;
-    //  - a full dump of all valid entries prints at every mode switch
-    //    (right after the swap — showing exactly what survived) and at
-    //    the end of simulation.
-    // A simulation shadow of {valid, tag, format} per (row, way) mirrors
-    // the logical writes, so the dump needs no hierarchical SRAM access.
-    // =====================================================================
+  `define RSD_HYB_DCACHE_SHADOW
+`endif
+`ifdef RSD_HYB_DCACHE_INVARIANT
+  `define RSD_HYB_DCACHE_SHADOW
+`endif
+
+`ifdef RSD_HYB_DCACHE_SHADOW
     logic         trValid[DCACHE_INDEX_NUM][DCACHE_WAY_NUM];
     DCacheTagPath trTag[DCACHE_INDEX_NUM][DCACHE_WAY_NUM];
     logic         trIsFA[DCACHE_INDEX_NUM][DCACHE_WAY_NUM];
     longint       trCycle;
     logic         trPrevActiveFA;
+    logic         trDirty;   // a valid tag write occurred last cycle
 
     function automatic PhyAddrPath TraceEntryAddr(
         input int r, input int w);
@@ -582,6 +594,7 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             : HybSA_BuildFullAddr(DCacheIndexPath'(r), trTag[r][w]);
     endfunction
 
+`ifdef RSD_HYB_DCACHE_TRACE
     // Full-grid dump: every row x way, one line per row, so empty slots
     // (e.g. all of region W right after a mode switch) are visible as
     // structure rather than simply absent. Cell format: <addr><S|F> for
@@ -614,39 +627,47 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
                  trCycle, n);
     endtask
 
-    // Periodic dumps: +DC_DUMP_INTERVAL=<cycles> at RUNTIME (no rebuild)
-    // adds a full dump every N cycles on top of the mode-switch and
-    // end-of-simulation dumps. Example:
-    //   VMain_Zynq_Wrapper TEST_CODE=... +DC_DUMP_INTERVAL=1000
+    // Periodic dumps: +DC_DUMP_INTERVAL=<cycles> at RUNTIME (no rebuild).
     longint trDumpInterval;
-
     initial begin
         if (!$value$plusargs("DC_DUMP_INTERVAL=%d", trDumpInterval))
             trDumpInterval = 0;
+    end
+    final begin
+        TraceDumpState("end of simulation");
+    end
+`endif
+
+    initial begin
         for (int r = 0; r < DCACHE_INDEX_NUM; r++)
             for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
                 trValid[r][w] = 1'b0;
                 trTag[r][w] = '0;
                 trIsFA[r][w] = 1'b0;
             end
+        trDirty = 1'b0;
     end
 
+    // Shadow update (+ trace state-delta prints and dumps when tracing).
     always_ff @(posedge port.clk) begin
+        automatic logic anyValidWrite;
         if (port.rst) begin
             trCycle <= 0;
             trPrevActiveFA <= port.activeFA;
+            trDirty <= 1'b0;
         end
         else begin
             trCycle <= trCycle + 1;
             trPrevActiveFA <= port.activeFA;
+            anyValidWrite = 1'b0;
 
-            // State deltas: every logical tag write.
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
                 for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
                     if (tagArrayWE[w][p]) begin
                         automatic int r = int'(tagArrayIndex[p]);
                         automatic logic isFA =
                             port.activeFA && tagIndexIsRegionW[p];
+`ifdef RSD_HYB_DCACHE_TRACE
                         if (tagArrayIn[p].valid)
                             $display("[DC-TAG  %6d] FILL       row %2d way %0d  addr=%08x  (%s)",
                                 trCycle, r, w,
@@ -657,27 +678,59 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
                             $display("[DC-TAG  %6d] INVALIDATE row %2d way %0d  addr=%08x  (was %s)",
                                 trCycle, r, w, TraceEntryAddr(r, w),
                                 trIsFA[r][w] ? "FA line" : "SA line");
+`endif
                         trValid[r][w] <= tagArrayIn[p].valid;
                         trTag[r][w] <= tagArrayIn[p].tag;
                         trIsFA[r][w] <= isFA;
+                        if (tagArrayIn[p].valid) anyValidWrite = 1'b1;
                     end
                 end
             end
+            trDirty <= anyValidWrite;
 
+`ifdef RSD_HYB_DCACHE_TRACE
             // Full dump right after every mode swap: what survived.
             if (port.activeFA != trPrevActiveFA)
                 TraceDumpState(port.activeFA ? "switched SA -> FA"
                                              : "switched FA -> SA");
-
             // Periodic dump (runtime plusarg; 0 = disabled).
             if (trDumpInterval > 0 &&
                 (trCycle % trDumpInterval) == trDumpInterval - 1)
                 TraceDumpState("periodic");
+`endif
         end
     end
+`endif  // RSD_HYB_DCACHE_SHADOW
 
-    final begin
-        TraceDumpState("end of simulation");
+`ifdef RSD_HYB_DCACHE_INVARIANT
+    // Duplicate-copy invariant (on by default under !RSD_SYNTHESIS;
+    // disable with +define+RSD_HYB_DCACHE_NO_INVARIANT): no physical line
+    // address may be valid in two cache locations at once. The dangerous
+    // instance is a preserved region-N (SA) copy coexisting with a live
+    // region-W (FA) copy of the SAME line — precisely what the FA fill
+    // probe prevents; a probe regression forms exactly this duplicate.
+    // Also catches any same-set double-insert. Scanned only after a valid
+    // tag write (duplicates can only form on a write), O(entries) via an
+    // address -> location map.
+    always_ff @(posedge port.clk) begin
+        automatic int loc[longint];   // addr -> packed (row<<16 | way)
+        automatic longint a;
+        if (!port.rst && trDirty) begin
+            loc.delete();
+            for (int r = 0; r < DCACHE_INDEX_NUM; r++) begin
+                for (int w = 0; w < DCACHE_WAY_NUM; w++) begin
+                    if (trValid[r][w]) begin
+                        a = longint'(TraceEntryAddr(r, w));
+                        if (loc.exists(a))
+                            $error("HybDCache duplicate-copy invariant VIOLATED @%0d: line addr %08x valid at (row %0d way %0d) and (row %0d way %0d)",
+                                trCycle, a[31:0],
+                                (loc[a] >> 16), (loc[a] & 32'hffff), r, w);
+                        else
+                            loc[a] = (r << 16) | w;
+                    end
+                end
+            end
+        end
     end
 `endif
 
