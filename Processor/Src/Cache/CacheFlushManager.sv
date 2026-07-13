@@ -79,10 +79,18 @@ module CacheFlushManager(
             end
         end
         PHASE_SEND_REQUEST: begin
-            if (cacheSystem.icFlushReqAck && cacheSystem.dcFlushReqAck) begin
-                icFlushReq = TRUE;
+            // A FENCE.I flushes BOTH caches (instruction-cache coherence).
+            // A DCache SA<->FA mode switch flushes only the DCache: the
+            // ICache is unaffected by the DCache's mode, so flushing it
+            // (256 sets) and re-warming the I-side on every switch is pure
+            // waste. regTriggeredByFenceI selects; for a mode switch the
+            // ICache is neither requested nor waited on (its completion is
+            // pre-marked done below).
+            if ((!regTriggeredByFenceI || cacheSystem.icFlushReqAck) &&
+                cacheSystem.dcFlushReqAck) begin
+                icFlushReq = regTriggeredByFenceI;
                 dcFlushReq = TRUE;
-                nextIcFlushComplete = FALSE;
+                nextIcFlushComplete = !regTriggeredByFenceI;
                 nextDcFlushComplete = FALSE;
                 nextPhase = PHASE_PROCESSING;
             end
