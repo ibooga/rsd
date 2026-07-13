@@ -132,6 +132,13 @@ test-all: test-1 test-2
 # (see Scripts/run_test_matrix.sh; pass config names to run a subset).
 test-matrix:
 	Scripts/run_test_matrix.sh
+
+# Standalone unit benches for the shared FA sub-modules (FaSearchTable,
+# FaVictimSelector, HybFaTagArray) via Verilator --binary. These are
+# geometry- and build-independent (no RSD_SRC_CFG), so they run without a
+# core build and gate the sub-modules in isolation.
+test-unit:
+	$(MAKE) -C Verification/UnitTest/FaSearchTable RSD_VERILATOR_BIN=$(VERILATOR_BIN) run
 test-1: $(LEVEL1_TESTS)
 	@echo "==== Test Successful (test-1) ===="
 test-2: $(LEVEL2_TESTS)

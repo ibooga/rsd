@@ -469,4 +469,20 @@ module FaSearchTable #(
         end
     end
 
+`ifndef RSD_SYNTHESIS
+    // Invariant (simulation only): at most one valid entry per tag. The
+    // allocation CAM attaches a matching request to the existing entry
+    // rather than creating a duplicate, so two entries must never race the
+    // same line — the collective-thrash bug dedup exists to prevent.
+    always_ff @(posedge clk) begin
+        if (!rst) begin
+            for (int a = 0; a < ENTRY_NUM; a++)
+                for (int b = a + 1; b < ENTRY_NUM; b++)
+                    assert (!(valid_[a] && valid_[b] && tag_[a] == tag_[b]))
+                        else $error("FaSearchTable: duplicate valid tag %h in entries %0d and %0d",
+                                    tag_[a], a, b);
+        end
+    end
+`endif
+
 endmodule : FaSearchTable

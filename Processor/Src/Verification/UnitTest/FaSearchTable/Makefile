@@ -2,7 +2,7 @@
 # (Verilator --binary, no license needed).  Run: make run
 
 VERILATOR ?= $(if $(RSD_VERILATOR_BIN),$(RSD_VERILATOR_BIN),verilator)
-VFLAGS = --binary --timing -Wno-WIDTH -Wno-UNUSEDSIGNAL -Wno-TIMESCALEMOD --timescale 1ns/1ps
+VFLAGS = --binary --assert --timing -Wno-WIDTH -Wno-UNUSEDSIGNAL -Wno-TIMESCALEMOD --timescale 1ns/1ps
 
 run: run-table run-victim run-tagarray
 

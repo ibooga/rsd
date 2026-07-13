@@ -142,6 +142,7 @@ module FaVictimSelector #(
     // ------------------------------------------------------------------
     // Randomized policy (POLICY_RANDOM = 1): 16-bit Fibonacci LFSR
     // ------------------------------------------------------------------
+    localparam logic [15:0] LFSR_SEED = 16'hACE1;   // nonzero reset state
     logic [15:0] lfsr;
     logic lfsrFeedback;
     assign lfsrFeedback = lfsr[15] ^ lfsr[13] ^ lfsr[12] ^ lfsr[10];
@@ -239,7 +240,7 @@ module FaVictimSelector #(
     always_ff @(posedge clk) begin
         if (rst) begin
             plruState <= '0;
-            lfsr <= 16'hACE1;
+            lfsr <= LFSR_SEED;
             for (int r = 0; r < RESERVATION_NUM; r++) begin
                 resValid[r] <= 1'b0;
                 resEntry[r] <= '0;
@@ -283,5 +284,30 @@ module FaVictimSelector #(
             end
         end
     end
+
+`ifndef RSD_SYNTHESIS
+    // ------------------------------------------------------------------
+    // Invariant checks (simulation only). The reservation exclusion is
+    // the safety property that lets concurrent in-flight misses share one
+    // selector without ever targeting the same victim.
+    // ------------------------------------------------------------------
+    always_ff @(posedge clk) begin
+        if (!rst) begin
+            // (a) The proposed victim is never a reserved entry, whenever
+            // at least one non-reserved entry exists to choose instead.
+            if (~(&reservedMask))
+                assert (!reservedMask[proposedVictim])
+                    else $error("FaVictimSelector: proposedVictim %0d is reserved",
+                                proposedVictim);
+            // (b) No two live reservations point at the same entry.
+            for (int a = 0; a < RESERVATION_NUM; a++)
+                for (int b = a + 1; b < RESERVATION_NUM; b++)
+                    assert (!(resValid[a] && resValid[b] &&
+                              resEntry[a] == resEntry[b]))
+                        else $error("FaVictimSelector: entry %0d double-reserved (slots %0d,%0d)",
+                                    resEntry[a], a, b);
+        end
+    end
+`endif
 
 endmodule : FaVictimSelector
