@@ -69,3 +69,69 @@ history of fix attempts that broke other tests.
 4. Fix; then wire ModeSwitchFuzz into HYB_TESTS/FA_TESTS as a gating
    regression (it is deliberately NOT wired in yet — it would hang the
    suite).
+
+## Deepened diagnosis (2026-07-12, after a fix attempt)
+
+The deadlock was root-caused precisely, and a natural fix was attempted
+and REJECTED because it corrupts data — the bug is more entangled than
+a simple completion-edge miss. Findings, as the starting point for a
+dedicated effort:
+
+### Exact mechanism
+The head store, once it allocates an MSHR, stalls in StoreCommitter
+(tag stage) until `portMSHRPhase[storeMSHRID] > MISS_WRITE_CACHE_REQUEST`
+— i.e., the single MISS_HANDLING_COMPLETE cycle, because a
+store-allocated MSHR self-frees immediately (`isAllocatedByStore ->
+INVALID`). Freeze-state dump at the hang:
+```
+[FREEZE-SC] tagStageValid=1 condEn=1 hasMSHR=1 mshrID=0 mshrPhase=0 stall=1
+[FREEZE]    mshr0 valid=0 phase=0 ...   mshr1 valid=0 phase=0 ...
+```
+The store believes it holds MSHR 0 and waits for phase>22, but MSHR 0
+is INVALID (0). It missed the completion.
+
+### Why a completion-edge fix is not enough
+Two candidate fixes, each fails a different way — which is the tell
+that the real bug is in the store's MSHR-id TRACKING, not the edge:
+
+1. Release also on `phase == INVALID` (after allocated): removes the
+   hang, but INTRODUCES DATA CORRUPTION (ModeSwitchFuzz OPS=1500 went
+   0 fails -> 6 fails). Notably, several released-on-INVALID stores DID
+   write their data (DC-FILLDATA present), so the corruption is a
+   TIMING SIDE EFFECT of releasing stores earlier (the pipeline then
+   proceeds into a different, still-broken interleaving) rather than a
+   simple lost store — i.e., removing the hang unmasks a second issue.
+
+2. Pin the MSHR in MISS_HANDLING_COMPLETE until the store acks (make
+   the completion a stable level): would re-DEADLOCK on the case where
+   the store's tracking points at an MSHR that never reaches COMPLETE
+   (a stale/mis-latched storeMSHRID).
+
+### Suspected root cause
+`storeMSHRID` and `headStoreHasAllocatedMSHRPipeReg` (StoreCommitter.sv
+~112-124) update on separate conditions: `storeMSHRID <=
+portStoreMSHRID` fires unconditionally whenever `portStoreHasAllocatedMSHR`,
+while the flag has a `!stallStoreTagStage`-clear / `!flag`-set guard.
+Across the release-clear vs new-allocation-latch boundary these can
+desync, so the store can end up watching an MSHR that is not the one
+handling its write. Fixing this needs the two to be latched ATOMICALLY
+(only the current head store's FIRST allocation) and cleared together,
+AND then a level-based completion — but the OPS=1500 6-fail side effect
+above means even that must be validated against the fuzzer at several
+OPS values, the full suite, and the config matrix before trusting it.
+
+### Recommended approach for the fix
+1. Get a Kanata log at the freeze to confirm the stuck instruction is
+   the head store and identify the exact desync cycle.
+2. Rework the StoreCommitter MSHR tracking to latch storeMSHRID +
+   headStoreHasAllocatedMSHRPipeReg atomically on the head store's
+   first allocation only.
+3. Make completion level-based on that (correctly-tracked) MSHR.
+4. Validate: ModeSwitchFuzz at OPS in {1500,2000,2500,3000} on HYB +
+   pure-FA (0 fails, no hang), full test-1/test-hyb, and test-matrix.
+5. Only then wire ModeSwitchFuzz into the suite as a gating regression.
+
+The StoreCommitter is SHARED with the plain DCache; whether the plain
+SA build also hangs under this fuzzer was not tested and should be
+checked (it determines whether the fix is FA-specific or a shared,
+pre-existing RSD bug).
