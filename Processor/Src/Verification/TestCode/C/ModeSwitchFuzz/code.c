@@ -4,13 +4,32 @@
 // switches, FENCE.I, and back-to-back mcachectl toggles, each load
 // verified against a software mirror.
 //
-// !!! INVESTIGATION ARTIFACT — CURRENTLY REPRODUCES AN OPEN DEADLOCK !!!
+// !!! INVESTIGATION ARTIFACT — CURRENTLY REPRODUCES AN OPEN BUG !!!
 // At OPS=3000, HOTN=72 this HANGS on the default HYB build: the fuzzer
 // found a real FA store-miss pipeline deadlock -- a store misses in FA
-// mode, allocates an MSHR, and is never re-issued; cache + pipeline
-// freeze. See notes/FA_StoreMiss_Deadlock.md. Deliberately NOT wired
-// into HYB_TESTS/FA_TESTS until that bug is fixed (it would hang the
+// mode and stalls in StoreCommitter watching the WRONG (idle) MSHR, so
+// its writeback never completes; cache + pipeline freeze. Deliberately
+// NOT wired into HYB_TESTS/FA_TESTS until fixed (it would hang the
 // suite). Reduce OPS/HOTN for a passing run in other experiments.
+//
+// ROOT CAUSE + FIX STATUS: notes/FA_StoreMiss_Deadlock.md. In short:
+// StoreCommitter's storeMSHRID / headStoreHasAllocatedMSHRPipeReg
+// tracking desyncs, and the completion test is a one-cycle edge. TWO
+// fix attempts were measured and REJECTED (see the notes' table):
+//   - atomic MSHR-id latch alone: clean at OPS=1500 but STILL hangs at
+//     3000 (residual desync);
+//   - + release-the-store-on-INVALID: removes the hang but SILENTLY
+//     CORRUPTS DATA (0 -> 6 fails at OPS=1500) because it releases a
+//     store watching a wrong idle MSHR, dropping its real writeback.
+// No RTL was committed: turning a detectable hang into silent data
+// corruption is a regression. The real fix must make storeMSHRID
+// robustly identify the head store's live MSHR (atomic latch is a
+// start but insufficient) -- a focused effort, start from a Kanata log
+// at the freeze. DO NOT "fix" this by releasing the store on INVALID.
+//
+// If this test starts PASSING at OPS=3000/HOTN=72, the deadlock is
+// fixed AND no data mismatches remain -- wire it into HYB_TESTS/
+// FA_TESTS as a gating regression at that point.
 //
 // The interleaving-specific bugs this campaign has found (fence-park
 // deadlock, store-drain mode crossing, lost mode-change, FA
