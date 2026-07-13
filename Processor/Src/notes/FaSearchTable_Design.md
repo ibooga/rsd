@@ -268,3 +268,48 @@ timeouts (serial output correct in every case; caps are sized for SA
 latency). Pure-FA measurements match the HYB build's FA mode:
 FAMissStress walks ~23.1k/23.9k, steady cold kernel 76,424 (HYB-FA:
 76,157) — same modules, same behavior in both builds.
+
+## Amendment 4 (2026-07-12): B4 re-evaluated with measurements — RETIRED
+
+Design-3 re-examined B4 (ReplayQueue searchID wakeup) under the post-
+probe / preservation economics, per the pre-campaign review. Verdict:
+**B4 stays retired**, and the data redirects FA-performance effort to
+search parallelism (SEARCH_ROWS_PER_CYCLE).
+
+Measured replay-pass overhead (passes per SERVED access; B4 can only
+recover the re-ISSUE cost of these, not the wait itself):
+
+| workload | load passes/acc | store passes/acc |
+|---|---|---|
+| FibonacciFA_Steady (99% hit) | 0.69 | 0.80 |
+| FAMissStress (52% load hit)  | 1.43 | 0.22 |
+| RegionRoundTrip              | 1.56 | 0.28 |
+
+Still ~0.7–1.5, matching the ~0.7 that justified the original deferral
+(Amendment 2). The passes are dominated by UNAVOIDABLE waiting — the
+constant-time full-row search (R1; not reducible without breaking the
+security property) and memory latency on misses — neither of which B4
+touches; B4 only removes the polling re-issue.
+
+Scaling vs FA_ROW_NUM (FibonacciFA_Steady) is the decisive result:
+
+| FA_ROW_NUM | load passes/acc | FA cycles | search-ACTIVE % |
+|---|---|---|---|
+| 4  | 0.99 | 49,113 | 43% |
+| 8  | 0.69 | 79,792 | 65% |
+| 16 | 1.06 | 94,162 | 78% |
+
+Replay churn is FLAT (~1 pass/acc) across FA sizes, so B4's addressable
+overhead neither dominates nor grows. What DOES grow is search-active
+cycles (43% -> 78%): the FA bottleneck is SEARCH LATENCY, not replay.
+B4 cannot reduce search latency; SEARCH_ROWS_PER_CYCLE (the FF-region-W
+"design-1" lever) can — at higher rows/cycle a lookup resolves in
+fewer cycles, cutting both search-active time AND the residual replays,
+making B4 fully moot. Upper-bound check: even if B4 erased ALL load
+replay passes at FA=16 (13,548 / 94,162 = 14% of FA cycles), the kernel
+is 78% search-active (latency-bound, not issue-bound), so freed issue
+slots would not convert to saved cycles.
+
+Conclusion: do NOT implement B4 (its blast radius — scheduler + memory
+pipe + 3 interfaces — is unjustified). The §4 plumbing plan is kept for
+the record only. Pursue SEARCH_ROWS_PER_CYCLE for FA throughput.
