@@ -78,29 +78,16 @@ input
 
     // --- FA search mechanism (FA controller only) ---
     logic pendingSearchActive[DCACHE_LSU_PORT_NUM];
-    logic searchPortBusy[DCACHE_ARRAY_PORT_NUM];
 
-    // --- FA global LRU eviction target ---
+    // --- FA victim reservation ---
 `ifdef RSD_HYB_DCACHE_COMPILE
-    FaDCacheEntryPath globalLRU_EvictEntry;
-    // FA victim reservation (B5): the miss handler reserves a victim at
-    // MSHR allocation; the selector never proposes a reserved entry, so
-    // concurrent misses get distinct victims (replaces the GENUINE-MISS
-    // !mshrConflict serialization).
+    // The miss handler reserves a victim at MSHR allocation; the selector
+    // never proposes a reserved entry, so concurrent misses get distinct
+    // victims (replaces the GENUINE-MISS !mshrConflict serialization).
     logic             faVictimReserve[MSHR_NUM];
     FaDCacheEntryPath faVictimReserveEntry[MSHR_NUM];
     logic             faVictimRelease[MSHR_NUM];
 `endif
-
-    // --- FA performance counters ---
-    DataPath realLoadHitCount;
-    DataPath realLoadMissCount;
-    DataPath realStoreHitCount;
-    DataPath realStoreMissCount;
-    DataPath uniqueLoadHitCount;
-    DataPath uniqueLoadMissCount;
-    DataPath uniqueStoreHitCount;
-    DataPath uniqueStoreMissCount;
 
     // --- MSHR<>Memory ---
     logic mshrMemReq[MSHR_NUM];
@@ -199,7 +186,6 @@ input
         dataArrayDataOut, dataArrayDirtyOut,
         replArrayDataOut
 `ifdef RSD_HYB_DCACHE_COMPILE
-        , globalLRU_EvictEntry
         , faVictimReserveEntry
 `endif
     );
@@ -210,7 +196,7 @@ input
         clk, rst,
         activeFA,
         lsuCacheReq, mshrCacheReq, dcFlushing, switchTailActive,
-        pendingSearchActive, searchPortBusy,
+        pendingSearchActive,
         lsuMuxIn, mshrCacheMuxIn,   // for the same-index interlock
     output
         lsuCacheGrt, mshrCacheGrt,
@@ -236,9 +222,7 @@ input
         dataArrayWE, dataArrayIndexIn, dataArrayDataIn, dataArrayDirtyIn,
         dataArrayByteWE_In, dataArrayWriteWay, dataArrayReadWay, dataArrayDoesReadEvictedWay,
         replArrayWE, replArrayIndexIn, replArrayDataIn,
-        pendingSearchActive, searchPortBusy,
-        realLoadHitCount, realLoadMissCount, realStoreHitCount, realStoreMissCount,
-        uniqueLoadHitCount, uniqueLoadMissCount, uniqueStoreHitCount, uniqueStoreMissCount
+        pendingSearchActive
     );
 
     // Shared memory arbiter + multiplexer
@@ -270,7 +254,7 @@ input
         storedLineData, storedLineByteWE,
         dcFlushing, flushKind,
 `ifdef RSD_HYB_DCACHE_COMPILE
-        globalLRU_EvictEntry, faVictimReserveEntry,
+        faVictimReserveEntry,
 `endif
     output
 `ifdef RSD_HYB_DCACHE_COMPILE

@@ -19,7 +19,6 @@
 import BasicTypes::*;
 import OpFormatTypes::*;
 import CacheSystemTypes::*;
-import OpFormatTypes::*;
 import MemoryMapTypes::*;
 import LoadStoreUnitTypes::*;
 import ActiveListIndexTypes::*;
@@ -245,7 +244,6 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
     logic faTouchValid[DCACHE_ARRAY_PORT_NUM];
     FaDCacheEntryPath faTouchEntry[DCACHE_ARRAY_PORT_NUM];
     logic [$clog2(MSHR_NUM > 1 ? MSHR_NUM : 2)-1:0] faReserveSlot[MSHR_NUM];
-    logic faReserveGrant[MSHR_NUM];
     FaDCacheEntryPath faReserveEntry[MSHR_NUM];
 
     always_comb begin
@@ -291,8 +289,11 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         .touchEntry(faTouchEntry),
         .reserveReq(port.faVictimReserve),
         .reserveSlot(faReserveSlot),
-        .reserveGrant(faReserveGrant),
         .reserveEntry(faReserveEntry),
+        // reserveGrant is a selector-internal handshake (also exercised by
+        // the unit bench); the reservation always grants here, so HybDCache
+        // does not gate on it. Left explicitly unconnected.
+        .reserveGrant(),
         .releaseReq(port.faVictimRelease),
         .proposedVictim(globalEvictEntry)
     );
@@ -420,8 +421,7 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
             saReplResult[p] = (DCACHE_WAY_NUM == 1) ? 0 : TreeLRU_CalcEvictedWay(saReplArrayOutFlat[p]);
         end
 
-        // --- FA victim (from FaVictimSelector; kept for compatibility) ---
-        port.globalLRU_EvictEntry = globalEvictEntry;
+        // --- FA victim way (from FaVictimSelector) ---
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             faReplResult[p] = FaEntryToWay(globalEvictEntry);
         end
@@ -1090,8 +1090,6 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     logic         stAllocReq  [DCACHE_LSU_PORT_NUM];
     DCacheTagPath stAllocTag  [DCACHE_LSU_PORT_NUM];
     logic         stAllocGrant[DCACHE_LSU_PORT_NUM];
-    logic [$clog2(FA_SEARCH_ENTRY_NUM)-1:0] stAllocID[DCACHE_LSU_PORT_NUM];
-    logic [1:0]   stAllocEpoch[DCACHE_LSU_PORT_NUM];
 
     localparam FA_SCAN_PORT_NUM = 2;
     logic                stScanReq  [FA_SCAN_PORT_NUM];
@@ -1112,16 +1110,12 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     logic         stQueryHit    [FA_QUERY_PORT_NUM];
     logic [FA_ROW_W-1:0] stQueryHitRow[FA_QUERY_PORT_NUM];
     DCacheWayPath stQueryHitWay [FA_QUERY_PORT_NUM];
-    logic [$clog2(FA_SEARCH_ENTRY_NUM)-1:0] stQueryID[FA_QUERY_PORT_NUM];
 
     logic         stSnoopWE   [DCACHE_ARRAY_PORT_NUM];
     logic [FA_ROW_W-1:0] stSnoopRow[DCACHE_ARRAY_PORT_NUM];
     DCacheWayPath stSnoopWay  [DCACHE_ARRAY_PORT_NUM];
     DCacheTagPath stSnoopTag  [DCACHE_ARRAY_PORT_NUM];
     logic         stSnoopValid[DCACHE_ARRAY_PORT_NUM];
-
-    logic       stEntryDone [FA_SEARCH_ENTRY_NUM];
-    logic [1:0] stEntryEpoch[FA_SEARCH_ENTRY_NUM];
 
     // Scan harvesting: the table reads the tag array on ADDR-stage-idle
     // array ports (lowest priority; no arbiter/shared-type changes).
@@ -1233,7 +1227,6 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             scanIssuePort[sp] = '0;
             scanIssueCollide[sp] = FALSE;
         end
-        port.searchPortBusy = '{default: FALSE};   // port locking retired
         if (port.activeFA && DCACHE_FA_ROW_NUM > 1) begin
             automatic int sp = 0;
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
@@ -1624,17 +1617,6 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             muxDataOut[r].dataDirtyOut = dataArrayDirtyOutTmp[ portOutRegDataStg[r] ];
             muxDataOut[r].replDataOut = replArrayDataOutTmp[ portOutRegDataStg[r] ];
         end
-
-        // Legacy FA counters retired (unreliable at multi-row; superseded
-        // by the serve-time statistics below). Kept as interface signals.
-        port.realLoadHitCount = '0;
-        port.realLoadMissCount = '0;
-        port.realStoreHitCount = '0;
-        port.realStoreMissCount = '0;
-        port.uniqueLoadHitCount = '0;
-        port.uniqueLoadMissCount = '0;
-        port.uniqueStoreHitCount = '0;
-        port.uniqueStoreMissCount = '0;
     end
 
     // --- FA search table instance ---
@@ -1655,8 +1637,6 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
         .allocReq(stAllocReq),
         .allocTag(stAllocTag),
         .allocGrant(stAllocGrant),
-        .allocID(stAllocID),
-        .allocEpoch(stAllocEpoch),
         .scanReq(stScanReq),
         .scanRow(stScanRow),
         .scanGrant(stScanGrant),
@@ -1670,14 +1650,20 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
         .queryHit(stQueryHit),
         .queryHitRow(stQueryHitRow),
         .queryHitWay(stQueryHitWay),
-        .queryID(stQueryID),
         .snoopWE(stSnoopWE),
         .snoopRow(stSnoopRow),
         .snoopWay(stSnoopWay),
         .snoopTag(stSnoopTag),
         .snoopValid(stSnoopValid),
-        .entryDone(stEntryDone),
-        .entryEpoch(stEntryEpoch)
+        // Epoch-based ReplayQueue wakeup outputs (design doc §4, deferred
+        // B4): exercised by the FaSearchTable unit bench but not consumed
+        // here — HybDCache holds replayed accesses via the mux mshrConflict
+        // path, not searchID epochs. Left explicitly unconnected.
+        .allocID(),
+        .allocEpoch(),
+        .queryID(),
+        .entryDone(),
+        .entryEpoch()
     );
 
     // Scan data return: tags of the harvested ports, one cycle after issue
@@ -1883,14 +1869,12 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     DataPath statLoadReplayPass, statStoreReplayPass;
     DataPath statLoadBypassReady;      // granted loads with MSHR data ready
     DataPath statSearchStarted;        // IDLE/DONE -> ACTIVE transitions
-    DataPath statSearchAbandoned;      // DONE -> IDLE (stale timeout or port conflict)
     DataPath statMuxGuardReplay;       // load replays forced by the same-index write guard
     DataPath statCyclesFA;             // cycles with activeFA
     DataPath statCyclesSearchActive;   // FA cycles with any search in ACTIVE
 
     // Replay-pass cause breakdown (FA mode; index [0]=load, [1]=store class)
     DataPath statReplayBlock[2];       // search not DONE yet
-    DataPath statReplayMismatch[2];    // DONE, but for a different tag
     DataPath statReplayInvalid[2];     // DONE, tag matches, result miss/invalid
     DataPath statReplayMSHRWait[2];    // DONE hit, waiting on own MSHR data
     DataPath statReplaySA[2];          // SA-mode mshrConflict passthrough
@@ -1899,7 +1883,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     always_ff @(posedge port.clk) begin
         int dLoadHit, dStoreHit, dLoadMiss, dStoreMiss;
         int dLoadReplay, dStoreReplay, dBypass, dGuard;
-        int dStarted, dAbandoned;
+        int dStarted;
         int r;
         if (port.rst) begin
             statServedLoadHit <= '0;
@@ -1910,13 +1894,11 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             statStoreReplayPass <= '0;
             statLoadBypassReady <= '0;
             statSearchStarted <= '0;
-            statSearchAbandoned <= '0;
             statMuxGuardReplay <= '0;
             statCyclesFA <= '0;
             statCyclesSearchActive <= '0;
             for (int c = 0; c < 2; c++) begin
                 statReplayBlock[c] <= '0;
-                statReplayMismatch[c] <= '0;
                 statReplayInvalid[c] <= '0;
                 statReplayMSHRWait[c] <= '0;
                 statReplaySA[c] <= '0;
@@ -1925,7 +1907,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
         else begin
             dLoadHit = 0; dStoreHit = 0; dLoadMiss = 0; dStoreMiss = 0;
             dLoadReplay = 0; dStoreReplay = 0; dBypass = 0; dGuard = 0;
-            dStarted = 0; dAbandoned = 0;
+            dStarted = 0;
 
             // Disposition of every granted LSU pass
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
@@ -1993,7 +1975,6 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                 if (stAllocReq[i] && stAllocGrant[i] && !stQueryPresent[i])
                     dStarted++;
             end
-            // "abandoned" retired: no camping states exist any more
 
             statServedLoadHit <= statServedLoadHit + dLoadHit;
             statServedStoreHit <= statServedStoreHit + dStoreHit;
@@ -2004,7 +1985,6 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             statLoadBypassReady <= statLoadBypassReady + dBypass;
             statMuxGuardReplay <= statMuxGuardReplay + dGuard;
             statSearchStarted <= statSearchStarted + dStarted;
-            statSearchAbandoned <= statSearchAbandoned + dAbandoned;
 
             if (port.activeFA) begin
                 statCyclesFA <= statCyclesFA + 1;
@@ -2038,13 +2018,12 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             $display("FA cycles: %0d (search ACTIVE in %0d = %0.1f%%)",
                 statCyclesFA, statCyclesSearchActive,
                 100.0 * real'(statCyclesSearchActive) / real'(statCyclesFA));
-            $display("Searches started: %0d, abandoned from DONE (stale/conflict): %0d",
-                statSearchStarted, statSearchAbandoned);
-            $display("Replay causes  load : block %0d, mismatch %0d, invalid %0d, mshrWait %0d",
-                statReplayBlock[0], statReplayMismatch[0],
+            $display("Searches started: %0d", statSearchStarted);
+            $display("Replay causes  load : block %0d, invalid %0d, mshrWait %0d",
+                statReplayBlock[0],
                 statReplayInvalid[0], statReplayMSHRWait[0]);
-            $display("Replay causes  store: block %0d, mismatch %0d, invalid %0d, mshrWait %0d",
-                statReplayBlock[1], statReplayMismatch[1],
+            $display("Replay causes  store: block %0d, invalid %0d, mshrWait %0d",
+                statReplayBlock[1],
                 statReplayInvalid[1], statReplayMSHRWait[1]);
         end
         $display("SA-mode replay passes: load %0d, store %0d",
@@ -2347,9 +2326,6 @@ module HybDCacheMissHandler(
                     end
                 end
 
-`ifdef RSD_HYB_DCACHE_TRACE
-                // (value-level trace hooks live in the phases below)
-`endif
                 MSHR_PHASE_FLUSH_DIRTY_CLEAR: begin
                     // Clear the walked way's dirty bit without touching
                     // tag/valid/data: dataWE=1 with byteWE='0 (the dirty
@@ -2559,27 +2535,25 @@ module HybDCacheMissHandler(
                 end
 
                 MSHR_PHASE_MISS_READ_MEM_REQUEST: begin
-                    if (TRUE) begin
-                        nextMSHR[i].victimValid = FALSE;
-                        port.mshrMemReq[i] = TRUE;
-                        port.mshrMemMuxIn[i].we = FALSE;
-                        port.mshrMemMuxIn[i].addr = HybToLineAddrFromFullAddr(mshr[i].newAddr);
-                        if (port.mshrMemGrt[i] && port.mshrMemMuxOut[i].ack) begin
-                            nextMSHR[i].memSerial = port.mshrMemMuxOut[i].serial;
-                            // Arm the level-armed line capture for this
-                            // serial (first-match-wins from here on).
-                            nextMSHR[i].lineArrived = FALSE;
-                            // FA-mode cachable misses probe region N under
-                            // the memory shadow; SA and uncachable go
-                            // straight to the receive wait.
-                            nextMSHR[i].phase =
-                                (port.activeFA && !mshr[i].isUncachable)
-                                    ? MSHR_PHASE_PROBE_REQUEST
-                                    : MSHR_PHASE_MISS_READ_MEM_RECEIVE;
-                        end
-                        else
-                            nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_REQUEST;
+                    nextMSHR[i].victimValid = FALSE;
+                    port.mshrMemReq[i] = TRUE;
+                    port.mshrMemMuxIn[i].we = FALSE;
+                    port.mshrMemMuxIn[i].addr = HybToLineAddrFromFullAddr(mshr[i].newAddr);
+                    if (port.mshrMemGrt[i] && port.mshrMemMuxOut[i].ack) begin
+                        nextMSHR[i].memSerial = port.mshrMemMuxOut[i].serial;
+                        // Arm the level-armed line capture for this
+                        // serial (first-match-wins from here on).
+                        nextMSHR[i].lineArrived = FALSE;
+                        // FA-mode cachable misses probe region N under
+                        // the memory shadow; SA and uncachable go
+                        // straight to the receive wait.
+                        nextMSHR[i].phase =
+                            (port.activeFA && !mshr[i].isUncachable)
+                                ? MSHR_PHASE_PROBE_REQUEST
+                                : MSHR_PHASE_MISS_READ_MEM_RECEIVE;
                     end
+                    else
+                        nextMSHR[i].phase = MSHR_PHASE_MISS_READ_MEM_REQUEST;
                 end
 
                 // --- FA fill probe (design doc §5.3) ---
