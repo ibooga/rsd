@@ -237,7 +237,7 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         end
     end
 
-    // FA victim selection: FaVictimSelector (B5) — parameterized policy
+    // FA victim selection: FaVictimSelector — parameterized policy
     // (tree-PLRU with phantom clamp / randomized) with per-MSHR victim
     // reservations. Reserved entries are never proposed, so concurrent
     // misses receive distinct victims.
@@ -250,7 +250,7 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             // Touches are gated to region-W rows: FaRowWayToEntry wraps
             // higher rows into the FA entry space, so an ungated tag
-            // write at row >= FA_ROW_NUM (flush walk; Phase-2 probes)
+            // write at row >= FA_ROW_NUM (flush walk; region-N probes)
             // would touch an aliased live entry's PLRU state
             // (design doc §4.2.3).
             // (32-bit compare: at pure-FA geometry the index type is too
@@ -364,7 +364,7 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
 
         // Tag region W: FA rows, full-width words, flip-flops.
         // Exposes the valid plane consumed below (replaces the shadow
-        // tagValidBitmap at C3 of the build order).
+        // tagValidBitmap register the design formerly carried).
         HybFaTagArray #(
             .ROW_NUM( DCACHE_FA_ROW_NUM ),
             .WAY_NUM( DCACHE_WAY_NUM ),
@@ -741,7 +741,7 @@ module HybDCacheArray(HybDCacheIF.HybDCacheArray port);
     //    lines can survive mode switches the upper bits are no longer
     //    don't-care;
     //  - in FA mode, no tag write may set valid at a region-N row
-    //    (Phase 2's probe writes only valid=FALSE there).
+    //    (the region-N probe writes only valid=FALSE there).
     generate
         if (HYB_TAG_HAS_REGION_N) begin : gen_region_asserts
             always_ff @(posedge port.clk) begin
@@ -874,7 +874,8 @@ endmodule : HybMemoryReqPortMultiplexer
 // =========================================================================
 // Combined SA/FA controller sub-modules
 // Each module contains both SA and FA logic, selected by port.activeFA.
-// Derived from DCache.sv (SA) and FaDCache.sv (FA).
+// Derived from DCache.sv (SA); the FA path was formerly the separate
+// FaDCache.sv, now merged into this file.
 // =========================================================================
 
 module HybDCacheArbiter(HybDCacheIF.HybDCacheArbiter port);
@@ -1165,7 +1166,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
 
         // FA scan bookkeeping: remember which array port carried the scan
         // issued last cycle (its data returns this cycle), and whether the
-        // read collided with a same-row tag write (R5).
+        // read collided with a same-row tag write.
         if (port.rst) begin
             for (int sp = 0; sp < FA_SCAN_PORT_NUM; sp++) begin
                 scanIssuedReg[sp]  <= FALSE;
@@ -1192,9 +1193,24 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
     end
 
 
+    // ======================================================================
+    // Per-cycle array driver + hit/serve datapath for all DCACHE_ARRAY_PORT
+    // ports. One combinational block because the stages share intermediate
+    // state and rely on last-write-wins ordering (e.g. the ADDR-stage tag
+    // inputs are conditionally re-steered by the FA scan below). Sections,
+    // in order:
+    //   1. Merge inputs            - collect LSU + MSHR mux requests
+    //   2. ADDR stage              - tag-array write/read inputs
+    //   3. FA scan issue           - harvest idle ports for search reads
+    //   4. FA snoop                - feed tag writes to the search table
+    //   5. TAG stage: hit/miss     - tag compare + MSHR-conflict detection
+    //   6. FA query / serve        - search-table serve decision
+    //   7. TAG stage: data inputs  - data-array WE/override scaffold
+    //   8. DATA stage              - data-array outputs
+    // ======================================================================
     always_comb begin
 
-        // Merge inputs
+        // ===== 1. Merge inputs =====
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++)
             muxIn[r] = port.lsuMuxIn[r];
         for (int r = 0; r < MSHR_NUM; r++)
@@ -1203,7 +1219,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
         for (int r = 0; r < MSHR_NUM; r++)
             portMSHRData[r] = port.mshrData[r];
 
-        // --- ADDR stage: tag array inputs ---
+        // ===== 2. ADDR stage: tag-array inputs =====
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             portIn = port.cacheArrayInSel[p];
             port.tagArrayWE[p]       = muxIn[ portIn ].tagWE;
@@ -1213,13 +1229,13 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             port.tagArrayValidIn[p]  = muxIn[ portIn ].tagValidIn;
         end
 
-        // --- FA search-table scan: harvest ADDR-stage-idle array ports ---
+        // ===== 3. FA scan issue: harvest ADDR-stage-idle array ports =====
         // The scans are the lowest-priority tag-array users: they only read
         // on ports the arbiter left ungranted this cycle. Up to
         // FA_SCAN_PORT_NUM scans (for different table entries) issue per
         // cycle — overlap BETWEEN constant-time searches is the
-        // side-channel-compatible throughput lever (R1: per-search work
-        // never varies).
+        // side-channel-compatible throughput lever (constant-time: per-
+        // search work never varies).
         scanAnyReq = FALSE;
         scanAnyIssue = FALSE;
         for (int sp = 0; sp < FA_SCAN_PORT_NUM; sp++) begin
@@ -1244,7 +1260,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                 if (stScanReq[k])
                     scanAnyReq = TRUE;
             // Same-row tag write on another (granted) port in the issue
-            // cycle makes the read undefined on an SRAM macro (R5): deliver
+            // cycle makes the read undefined on an SRAM macro: deliver
             // the collide flag with the data so the table restarts.
             for (int k = 0; k < FA_SCAN_PORT_NUM; k++) begin
                 if (scanIssue[k]) begin
@@ -1260,11 +1276,11 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
         for (int sp = 0; sp < FA_SCAN_PORT_NUM; sp++)
             stScanGrant[sp] = scanIssue[sp];
 
-        // --- FA search-table snoop: tag writes at their true ADDR stage ---
+        // ===== 4. FA snoop: tag writes at their true ADDR stage =====
         // (the retired FSM snooped one cycle late, at the TAG stage)
         // Gated to region-W rows: stSnoopRow truncates the index to
         // FA_ROW_W bits, so an ungated write at row >= FA_ROW_NUM (flush
-        // walk; Phase-2 probes) would alias onto an FA row and spuriously
+        // walk; region-N probes) would alias onto an FA row and spuriously
         // restart in-flight searches (design doc §4.2.2).
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             /* verilator lint_off UNSIGNED */
@@ -1280,7 +1296,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             stSnoopValid[p] = muxIn[port.cacheArrayInSel[p]].tagValidIn;
         end
 
-        // --- TAG stage: hit/miss detection ---
+        // ===== 5. TAG stage: hit/miss detection =====
         tagArrayDataOutTmp = port.tagArrayDataOut;
         tagArrayValidOutTmp = port.tagArrayValidOut;
 
@@ -1329,7 +1345,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             end
         end
 
-        // FA request detection + search-table query/alloc wiring
+        // ===== 6. FA query / serve: request detection + search-table wiring =====
         for (int r = 0; r < DCACHE_LSU_PORT_NUM; r++) begin
             currentReqValid[r] = FALSE;
             for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
@@ -1375,7 +1391,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
                 (r >= DCACHE_LSU_READ_PORT_NUM ||
                  !mshrAddrHit[portOutRegTagStg[r]] ||
                  mshrReadHit[portOutRegTagStg[r]]);
-            // B5: !mshrConflict dropped — victim reservations make
+            // Victim reservation: !mshrConflict dropped — reservations make
             // concurrent misses safe (distinct victims per MSHR). Same-
             // address dedup is still enforced via mshrAddrHit.
             faGenuineMiss[r] =
@@ -1482,14 +1498,14 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             end
         end
 
-        // --- TAG stage: data array inputs ---
+        // ===== 7. TAG stage: data-array inputs =====
         for (int p = 0; p < DCACHE_ARRAY_PORT_NUM; p++) begin
             port.dataArrayDataIn[p]    = muxInReg[p].dataDataIn;
             port.dataArrayDirtyIn[p]   = muxInReg[p].dataDirtyIn;
             // Write-way steering: flush writes always land on the walked
             // way (evictWay = flushWay), independent of tagWE. Without the
-            // isFlushReq term, a tagWE=0 flush write (Phase 2's
-            // FLUSH_DIRTY_CLEAR) would steer to repHitWay — the bogus
+            // isFlushReq term, a tagWE=0 flush write (the
+            // FLUSH_DIRTY_CLEAR phase) would steer to repHitWay — the bogus
             // tag-compare result against the walker's tagDataIn=0 — and
             // clear the wrong way's dirty bit (design doc §5.2).
             port.dataArrayWriteWay[p]  =
@@ -1608,7 +1624,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
             end
         end
 
-        // --- DATA stage: data array outputs ---
+        // ===== 8. DATA stage: data-array outputs =====
         dataArrayDataOutTmp = port.dataArrayDataOut;
         dataArrayDirtyOutTmp = port.dataArrayDirtyOut;
         replArrayDataOutTmp = port.replArrayDataOut;
@@ -1655,8 +1671,9 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
         .snoopWay(stSnoopWay),
         .snoopTag(stSnoopTag),
         .snoopValid(stSnoopValid),
-        // Epoch-based ReplayQueue wakeup outputs (design doc §4, deferred
-        // B4): exercised by the FaSearchTable unit bench but not consumed
+        // Epoch-based ReplayQueue wakeup outputs (design doc §4, the
+        // deferred epoch-wakeup path): exercised by the FaSearchTable unit
+        // bench but not consumed
         // here — HybDCache holds replayed accesses via the mux mshrConflict
         // path, not searchID epochs. Left explicitly unconnected.
         .allocID(),
@@ -1755,7 +1772,7 @@ module HybDCacheMux(HybDCacheIF.HybDCacheMux port);
         end
 
         // (3) FA search-table scan collision: detected at issue by the
-        // harvest logic; the table restarts the affected entry (R5).
+        // harvest logic; the table restarts the affected entry.
         for (int sp = 0; sp < FA_SCAN_PORT_NUM; sp++) begin
             if (scanIssue[sp] && scanIssueCollide[sp])
                 $display("[FA-SEARCH-TAG-COLLISION @%0t] row=%0h port=%0d",
@@ -2172,7 +2189,7 @@ module HybDCacheMissHandler(
             mshrFlushComplete[i] = FALSE;
             mergedLine[i] = '0;
 
-            // B5 victim reservation: reserve at allocation (cachable FA
+            // Victim reservation: reserve at allocation (cachable FA
             // misses only), release whenever the MSHR is not in use.
             port.faVictimReserve[i] = port.activeFA &&
                 port.initMSHR[i] && !flushMSHR_Allocation[i] &&
@@ -2198,7 +2215,7 @@ module HybDCacheMissHandler(
                         nextMSHR[i].isAllocatedByStore = portIsAllocatedByStore[i];
                         nextMSHR[i].isUncachable = port.isUncachable[i];
                         if (port.activeFA) begin
-                            // B5: capture the RESERVED victim (per-MSHR;
+                            // Capture the RESERVED victim (per-MSHR;
                             // concurrent misses get distinct entries)
                             nextMSHR[i].evictWay = FaEntryToWay(port.faVictimReserveEntry[i]);
                             nextMSHR[i].evictRow = FaEntryToRow(port.faVictimReserveEntry[i]);
@@ -3136,7 +3153,7 @@ module HybDCache(
                 continue;
 
             // Same-cycle same-line duplicate suppression: with concurrent
-            // misses allowed (B5), a load and a store to one line can both
+            // misses allowed (victim reservation), a load and a store to one line can both
             // reach GENUINE MISS in the same cycle; only one may allocate.
             dupLine = FALSE;
             for (int j = 0; j < i; j++) begin

@@ -11,7 +11,8 @@
 // bench asserts this as an invariant (T2).
 //
 // This module is parameter-pure (no project imports) so it can be tested
-// thoroughly in isolation and shared between HybDCache and FaDCache.
+// thoroughly in isolation and shared by the HybDCache (SA/FA) and the
+// pure-FA build.
 //
 
 module FaSearchTable #(
