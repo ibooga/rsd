@@ -135,3 +135,45 @@ The StoreCommitter is SHARED with the plain DCache; whether the plain
 SA build also hangs under this fuzzer was not tested and should be
 checked (it determines whether the fix is FA-specific or a shared,
 pre-existing RSD bug).
+
+## Refined diagnosis (2026-07-12, second fix attempt)
+
+Two more candidate fixes were built and measured, isolating the cause:
+
+| Change | OPS=1500 | OPS=3000 | suite |
+|---|---|---|---|
+| (baseline, committed) | 0 fails, completes | HANG | green |
+| atomic MSHR-id latch only | 0 fails, completes | HANG | green |
+| atomic latch + release-on-INVALID | 6 fails | 8 fails | green |
+
+Conclusions:
+- **Release-on-INVALID corrupts and must NOT be used.** Isolating it
+  (atomic-latch-only is clean; adding the INVALID release is what turns
+  0 fails into 6) shows the store is watching the WRONG (idle) MSHR:
+  releasing on that MSHR's INVALID skips the store's real writeback.
+  This also explains the earlier "released stores DID write" trace —
+  those were the correctly-tracked ones; the corrupting releases are the
+  mis-tracked ones.
+- **The atomic MSHR-id latch (storeMSHRID + flag set together only on
+  the head store's first allocation) is a genuine improvement** (removes
+  a real desync, keeps the suite green and parity bit-exact) but is
+  INSUFFICIENT: OPS=3000 still hangs, so a residual tracking desync (or
+  the completion edge) survives under higher store pressure.
+
+### Real fix required
+Make `storeMSHRID` robustly and ALWAYS identify the head store's
+in-flight MSHR, then a level-based completion on THAT id. The atomic
+latch is a start; the residual OPS=3000 hang means there is a further
+path where the store's tracked id and its actual MSHR diverge — likely
+needs the store to re-confirm its MSHR id against the live
+`storeHasAllocatedMSHR`/`storeMSHRID` from the cache each cycle rather
+than a one-shot latch, or the MSHR-pin (store-ack) approach so the id
+never has to be re-derived. Do NOT paper over a mis-tracked id with an
+INVALID-based release — it silently drops the store.
+
+### Not committed
+No RTL change was committed: the atomic-latch-only fix does not resolve
+the hang, and every fix that removes the hang so far corrupts data.
+Turning a detectable hang into silent data corruption would be a
+regression, so the baseline (deadlock present, suite green, fuzzer
+un-gated) is preserved pending the proper tracking rework.
