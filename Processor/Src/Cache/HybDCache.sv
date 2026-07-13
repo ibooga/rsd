@@ -2091,8 +2091,16 @@ module HybDCacheMissHandler(
             // line at the fill target will be destroyed by the fill, so
             // suppressing is always correct (the store replays and, once
             // the fill lands, misses and allocates its own MSHR).
+            // Exclude UNCACHABLE MSHRs: they never fill a cache line, so
+            // there is no doomed slot — yet an uncachable miss passes
+            // through phases inside the [RECEIVE_DATA, MISS_WRITE_CACHE]
+            // numeric range (MISS_READ_MEM_REQUEST/RECEIVE, and for stores
+            // UNCACHABLE_WRITE_*), and in FA mode still carries a real
+            // reserved evictRow/evictWay. Without this guard it would
+            // spuriously suppress a legitimate store hit on that line.
             port.mshrVictimLocked[i] =
                 mshr[i].valid &&
+                !mshr[i].isUncachable &&
                 mshr[i].phase >= MSHR_PHASE_VICTIM_RECEIVE_DATA &&
                 mshr[i].phase <= MSHR_PHASE_MISS_WRITE_CACHE_REQUEST;
             port.mshrVictimRow[i] = mshr[i].evictRow;

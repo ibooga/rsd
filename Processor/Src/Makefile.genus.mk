@@ -20,12 +20,15 @@ export RSD_GENUS_SOURCE_FILES = $(GENUS_SOURCE_FILES)
 
 # Extra Verilog defines for Genus. Genus reads NEITHER RSD_SRC_CFG nor
 # SynthesisMacros.sv — its define list is passed via this variable to the
-# tcl scripts. By default only the cache-configuration define is derived
-# from RSD_SRC_CFG (RSD_USE_HYB_DCACHE / RSD_USE_FA_DCACHE), keeping the
-# rest of the synthesis config comparable with earlier plain-DCache runs.
-# Override for full-config synthesis:
+# tcl scripts. By default the cache-mode select (RSD_USE_HYB_DCACHE /
+# RSD_USE_FA_DCACHE) AND any geometry overrides (RSD_CONF_DCACHE_*, e.g.
+# RSD_CONF_DCACHE_FA_ROW_NUM=16) are derived from RSD_SRC_CFG — so a
+# dimension-study synthesis run set up exactly like a verilator build,
+#   make -f Makefile.genus.mk ... RSD_EXTRA_CFG="+define+RSD_CONF_DCACHE_FA_ROW_NUM=16"
+# reaches Genus with the same geometry. The rest of the config stays
+# comparable with earlier plain-DCache runs. Override the whole set with:
 #   make -f Makefile.genus.mk ... GENUS_EXTRA_DEFINES="RSD_USE_HYB_DCACHE RSD_MARCH_FP_PIPE"
-GENUS_CACHE_DEFINES = $(patsubst +define+%,%,$(filter +define+RSD_USE_%,$(RSD_SRC_CFG)))
+GENUS_CACHE_DEFINES = $(patsubst +define+%,%,$(filter +define+RSD_USE_% +define+RSD_CONF_%,$(RSD_SRC_CFG)))
 GENUS_EXTRA_DEFINES ?= $(GENUS_CACHE_DEFINES)
 export RSD_GENUS_EXTRA_DEFINES = $(GENUS_EXTRA_DEFINES)
 
@@ -49,15 +52,6 @@ export TSMC_VT_VARIANT = $(VT_VARIANT)
 # ------------------------------------------------------------------------------
 # Synthesis Targets
 # ------------------------------------------------------------------------------
-
-# Original generic synthesis (tutorial library)
-.PHONY: genus-synth
-genus-synth:
-	@echo "Starting Genus Synthesis (Generic Library)..."
-	@echo "Source Files: $(GENUS_SOURCE_FILES)"
-	cd $(GENUS_WORK_DIR) && \
-	source $(CADENCE_SETUP) && \
-	genus -f synthesize.tcl
 
 # TSMC 28nm HPC+ synthesis
 .PHONY: genus-synth-tsmc28
