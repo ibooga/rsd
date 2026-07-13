@@ -105,3 +105,41 @@ hs*.dmp
 /.history
 
 matrix_results/
+
+# --- Post-campaign hygiene (2026-07-12) ---
+
+# Cadence Genus synthesis outputs (only the synthesize_*.tcl scripts are tracked)
+/Processor/Project/Genus/db/
+/Processor/Project/Genus/fv/
+/Processor/Project/Genus/outputs/
+/Processor/Project/Genus/reports/
+/Processor/Project/Genus/genus.cmd*
+/Processor/Project/Genus/genus.log*
+/Processor/Project/Genus/.rs_cai.tstamp
+/Processor/Project/Genus_TSMC_flat/
+/Processor/Project/Genus_w_32GB/
+/Processor/Project/Genus_w_128GB/
+/genus.cmd
+
+# Cadence Xcelium / xrun artifacts
+/Processor/Src/xcelium.d/
+/Processor/Src/xmprof.out
+/Processor/Src/xrun.history
+/Processor/Src/perf_analysis.f
+
+# Editor swap files and stale logs
+*.swp
+*.kate-swp
+*.OLD
+
+# Scratch test dirs and comparison outputs
+/Processor/Src/TempTest/
+/Processor/Src/Verification/TestCode/C/TempRB/
+/Processor/Src/Verification/TestCode/C/CacheModeToggleFaux/
+/Processor/Src/Verification/TestCode/C/comparisons/
+/test_comparison_results/
+
+# Off-repo working material staged locally (SRAM compiler kit, AI-session dumps)
+/cioannou@biaseda.ics.uci.edu/
+/jules_session_*/
+/jules_session_*.zip
